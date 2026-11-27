@@ -9,7 +9,7 @@ use std::rc::Rc;
 use bwapi::{Bot, Color, Context, CoordinateType, TextColor, UnitSet};
 use log::Logger;
 use reactor::Reactor;
-use tasks::{heartbeat, mine, pool};
+use tasks::{heartbeat, strategy};
 
 /// Game speed from the first frame on.
 const LOCAL_SPEED_START: i32 = 1;
@@ -72,8 +72,7 @@ impl<'game> Bot<'game> for ZzzBot<'game> {
         let reactor = Reactor::new();
         let spawner = reactor.spawner();
         spawner.spawn(heartbeat(game, logger.clone()));
-        spawner.spawn(pool(game, logger.clone()));
-        spawner.spawn(mine(game, logger.clone(), spawner.clone()));
+        spawner.spawn(strategy(game, logger.clone(), spawner.clone()));
 
         ZzzBot { name, own_units: me.units(), logger, reactor }
     }

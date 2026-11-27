@@ -92,8 +92,14 @@ async fn miner<'game>(game: Game<'game>, drone: Unit<'game>, patches: Rc<RefCell
     }
 }
 
-/// The spawning pool: built at 200 minerals, then waited for until complete.
-pub async fn pool<'game>(game: Game<'game>, logger: Rc<Logger>) {
+/// The build order as one line: each step waits for what it needs, the
+/// mining runs beside it from the first depot on.
+pub async fn strategy<'game>(game: Game<'game>, logger: Rc<Logger>, spawner: Spawner<'game>) {
+    // A completed depot to mine from.
+    until(game, |game| own_units(game).any(is_completed_depot)).await;
+    spawner.spawn(mine(game, logger.clone(), spawner.clone()));
+
+    // `build` waits for the 200 minerals and a drone by itself.
     let pool = build(game, UnitType::ZERG_SPAWNING_POOL, &logger).await;
     until(game, |_| pool.is_completed()).await;
     logger.line(game.frame_count(), "pool: completed");
@@ -177,8 +183,12 @@ fn can_afford(game: Game<'_>, unit_type: UnitType) -> bool {
 
 /// The first own unit of the type, a building under construction included.
 fn own_unit<'game>(game: Game<'game>, unit_type: UnitType) -> Option<Unit<'game>> {
-    let me = game.self_player().expect("the bot plays a match, not a replay");
-    all_units(game).find(|unit| unit.exists() && unit.player() == me && unit.unit_type() == unit_type)
+    own_units(game).find(|unit| unit.unit_type() == unit_type)
+}
+
+/// A completed own depot: the drones mine from here.
+fn is_completed_depot(unit: Unit<'_>) -> bool {
+    unit.is_completed() && unit.unit_type().is_resource_depot()
 }
 
 /// The mineral patches by the completed own depots and the drones on each.
@@ -239,9 +249,14 @@ fn is_free(game: Game<'_>, unit: Unit<'_>) -> bool {
 }
 
 /// The own drones that exist.
-fn own_drones<'game>(game: Game<'game>) -> impl Iterator<Item = Unit<'game>> + 'game {
+/// The own units that exist.
+fn own_units<'game>(game: Game<'game>) -> impl Iterator<Item = Unit<'game>> + 'game {
     let me = game.self_player().expect("the bot plays a match, not a replay");
-    all_units(game).filter(move |unit| unit.exists() && unit.player() == me && unit.unit_type().is_worker())
+    all_units(game).filter(move |unit| unit.exists() && unit.player() == me)
+}
+
+fn own_drones<'game>(game: Game<'game>) -> impl Iterator<Item = Unit<'game>> + 'game {
+    own_units(game).filter(|unit| unit.unit_type().is_worker())
 }
 
 /// The mineral patches by the completed own depots.
