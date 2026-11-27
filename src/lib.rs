@@ -69,9 +69,10 @@ impl<'game> Bot<'game> for ZzzBot<'game> {
             &format!("start: build {}, map {}", env!("BUILD_UNIX_TIME"), game.map_name()),
         );
 
-        let mut reactor = Reactor::new();
-        reactor.spawn(heartbeat(game, logger.clone()));
-        reactor.spawn(mine(game, logger.clone()));
+        let reactor = Reactor::new();
+        let spawner = reactor.spawner();
+        spawner.spawn(heartbeat(game, logger.clone()));
+        spawner.spawn(mine(game, logger.clone(), spawner.clone()));
 
         ZzzBot { name, own_units: me.units(), logger, reactor }
     }

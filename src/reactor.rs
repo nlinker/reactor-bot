@@ -1,19 +1,39 @@
 //! The async reactor: tasks are plain futures, polled once per frame.
 
 use std::{
+    cell::RefCell,
     future::Future,
     pin::Pin,
+    rc::Rc,
     sync::Arc,
     task::{Context, Poll, Wake, Waker},
 };
 
 use bwapi::Game;
 
+/// A running task: how the reactor stores a future.
+pub type Task<'game> = Pin<Box<dyn Future<Output = ()> + 'game>>;
+
 /// The tasks of one match. Each is polled once per frame until it completes,
 /// then dropped.
 pub struct Reactor<'game> {
-    tasks: Vec<Pin<Box<dyn Future<Output = ()> + 'game>>>,
+    tasks: Vec<Task<'game>>,
+    /// Tasks spawned while the reactor is ticking, added before the next poll round.
+    incoming: Rc<RefCell<Vec<Task<'game>>>>,
     waker: Waker,
+}
+
+/// Spawns tasks, also from inside a running task.
+#[derive(Clone)]
+pub struct Spawner<'game> {
+    incoming: Rc<RefCell<Vec<Task<'game>>>>,
+}
+
+impl<'game> Spawner<'game> {
+    /// Adds a task. It is polled from the next tick on.
+    pub fn spawn(&self, task: impl Future<Output = ()> + 'game) {
+        self.incoming.borrow_mut().push(Box::pin(task));
+    }
 }
 
 /// Nothing to wake: every task is polled again next frame anyway.
@@ -25,16 +45,20 @@ impl Wake for NoopWake {
 
 impl<'game> Reactor<'game> {
     pub fn new() -> Self {
-        Reactor { tasks: Vec::new(), waker: Waker::from(Arc::new(NoopWake)) }
+        Reactor {
+            tasks: Vec::new(),
+            incoming: Rc::new(RefCell::new(Vec::new())),
+            waker: Waker::from(Arc::new(NoopWake)),
+        }
     }
 
-    /// Adds a task. It is polled from the next frame on.
-    pub fn spawn(&mut self, task: impl Future<Output = ()> + 'game) {
-        self.tasks.push(Box::pin(task));
+    pub fn spawner(&self) -> Spawner<'game> {
+        Spawner { incoming: Rc::clone(&self.incoming) }
     }
 
-    /// Polls every task once and drops the finished ones.
+    /// Adds the spawned tasks, polls every task once, drops the finished ones.
     pub fn tick(&mut self) {
+        self.tasks.append(&mut self.incoming.borrow_mut());
         let mut cx = Context::from_waker(&self.waker);
         self.tasks.retain_mut(|task| task.as_mut().poll(&mut cx).is_pending());
     }
