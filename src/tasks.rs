@@ -3,7 +3,7 @@
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use bwapi::{Game, Position, Unit, UnitQuery};
+use bwapi::{Game, Position, Unit, UnitQuery, UnitType};
 
 use crate::{
     log::Logger,
@@ -21,6 +21,9 @@ const MINERAL_DEPOT_RADIUS: i32 = 10 * 32;
 
 /// Pause before a gather order is tried again after a failure.
 const RETRY_FRAMES: i32 = 300;
+
+/// Pause before a build place is looked for again when none fits.
+const PLACE_RETRY_FRAMES: i32 = 24;
 
 /// Logs a line now and then: proof that the reactor ticks.
 pub async fn heartbeat<'game>(game: Game<'game>, logger: Rc<Logger>) {
@@ -87,6 +90,95 @@ async fn miner<'game>(game: Game<'game>, drone: Unit<'game>, patches: Rc<RefCell
             claim = Some(new_claim);
         }
     }
+}
+
+/// The spawning pool: built at 200 minerals, then waited for until complete.
+pub async fn pool<'game>(game: Game<'game>, logger: Rc<Logger>) {
+    let pool = build(game, UnitType::ZERG_SPAWNING_POOL, &logger).await;
+    until(game, |_| pool.is_completed()).await;
+    logger.line(game.frame_count(), "pool: completed");
+}
+
+/// Builds a structure a drone morphs into, near the start location. Waits
+/// for the minerals, sends a drone, returns once the morph has started:
+/// only then are the minerals spent. A builder lost on the way or a dead
+/// order starts the wait again.
+pub async fn build<'game>(game: Game<'game>, unit_type: UnitType, logger: &Logger) -> Unit<'game> {
+    let name = unit_type.name();
+    let me = game.self_player().expect("the bot plays a match, not a replay");
+    loop {
+        if let Some(building) = own_unit(game, unit_type) {
+            return building;
+        }
+        until(game, |game| can_afford(game, unit_type)).await;
+        let Some(builder) = pick_builder(game) else {
+            next_frame().await;
+            continue;
+        };
+        let start = me.start_location();
+        let tile = game.build_location_with(unit_type, start, 64, unit_type.requires_creep());
+        if !game.can_build_here_with(tile, unit_type, Some(builder), false) {
+            sleep(game, PLACE_RETRY_FRAMES).await;
+            continue;
+        }
+        let frame = game.frame_count();
+        if let Err(error) = builder.build(unit_type, tile) {
+            logger.line(frame, &format!("{name}: failed: {error}"));
+            next_frame().await;
+            continue;
+        }
+        logger.line(
+            frame,
+            &format!(
+                "{name}: ordered, minerals {}, builder #{}, tile {},{}",
+                me.minerals(),
+                builder.id(),
+                tile.x,
+                tile.y
+            ),
+        );
+        // The trip to the tile.
+        loop {
+            next_frame().await;
+            let frame = game.frame_count();
+            if builder.unit_type() == unit_type {
+                logger.line(frame, &format!("{name}: started"));
+                return builder;
+            }
+            if !builder.exists() {
+                logger.line(frame, &format!("{name}: builder #{} lost", builder.id()));
+                break;
+            }
+            // Idle again with no fresh order: the order died on the way.
+            if is_free(game, builder) {
+                logger.line(frame, &format!("{name}: order died"));
+                break;
+            }
+        }
+    }
+}
+
+/// A drone to build with: completed and not morphing, the one nearest to
+/// the start location. Pulled off mining if need be.
+fn pick_builder<'game>(game: Game<'game>) -> Option<Unit<'game>> {
+    let me = game.self_player().expect("the bot plays a match, not a replay");
+    let start = me.start_location();
+    let home = Position::new(start.x * 32, start.y * 32);
+    own_drones(game)
+        .filter(|drone| drone.is_completed() && !drone.is_morphing())
+        .min_by_key(|drone| drone.distance_to_position(home))
+}
+
+/// Enough minerals and gas for the type.
+fn can_afford(game: Game<'_>, unit_type: UnitType) -> bool {
+    let me = game.self_player().expect("the bot plays a match, not a replay");
+    me.minerals() >= unit_type.mineral_price() && me.gas() >= unit_type.gas_price()
+}
+
+/// The first own unit of the type, a building under construction included.
+fn own_unit<'game>(game: Game<'game>, unit_type: UnitType) -> Option<Unit<'game>> {
+    let me = game.self_player().expect("the bot plays a match, not a replay");
+    all_units(game).find(|unit| unit.exists() && unit.player() == me && unit.unit_type() == unit_type)
 }
 
 /// The mineral patches by the completed own depots and the drones on each.
