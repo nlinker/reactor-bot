@@ -58,10 +58,10 @@ fn scbw_dir() -> Result<PathBuf, String> {
             .map(PathBuf::from)
             .ok_or_else(|| "--scbw requires a path".to_string());
     }
-    if let Ok(dir) = env::var("SCBW_DIR") {
-        if !dir.is_empty() {
-            return Ok(PathBuf::from(dir));
-        }
+    if let Ok(dir) = env::var("SCBW_DIR")
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir));
     }
     let dir = PathBuf::from(DEFAULT_SCBW);
     if !dir.is_dir() {
