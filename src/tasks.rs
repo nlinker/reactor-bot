@@ -6,6 +6,7 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use bwapi::{Game, Position, Unit, UnitQuery, UnitType};
 
 use crate::{
+    intel::{Enemy, Intel},
     log::Logger,
     reactor::{Spawner, next_frame, sleep, until},
 };
@@ -24,6 +25,9 @@ const RETRY_FRAMES: i32 = 300;
 
 /// Pause before a build place is looked for again when none fits.
 const PLACE_RETRY_FRAMES: i32 = 24;
+
+/// Distance from the map edge to the overlord's scouting goal (tiles).
+const EDGE_MARGIN: i32 = 4;
 
 /// Logs a line now and then: proof that the reactor ticks.
 pub async fn heartbeat<'game>(game: Game<'game>, logger: Rc<Logger>) {
@@ -94,15 +98,70 @@ async fn miner<'game>(game: Game<'game>, drone: Unit<'game>, patches: Rc<RefCell
 
 /// The build order as one line: each step waits for what it needs, the
 /// mining runs beside it from the first depot on.
-pub async fn strategy<'game>(game: Game<'game>, logger: Rc<Logger>, spawner: Spawner<'game>) {
+pub async fn strategy<'game>(game: Game<'game>, logger: Rc<Logger>, spawner: Spawner<'game>, intel: Intel) {
     // A completed depot to mine from.
     until(game, |game| own_units(game).any(is_completed_depot)).await;
     spawner.spawn(mine(game, logger.clone(), spawner.clone()));
+
+    // The overlord scouts the far side and turns back at the first enemy seen.
+    let overlord = wait_for(game, UnitType::ZERG_OVERLORD).await;
+    let log = logger.clone();
+    let intel = intel.clone();
+    spawner.spawn(async move {
+        let home = overlord.position();
+        let target = far_side(game, home);
+        if let Err(error) = overlord.move_to(target) {
+            log.line(game.frame_count(), &format!("scout: move failed: {error}"));
+            return;
+        }
+        log.line(
+            game.frame_count(),
+            &format!("scout: overlord #{} goes to {},{}", overlord.id(), target.x, target.y),
+        );
+        until(game, |game| {
+            !overlord.exists() || enemy_in_sight(game, overlord).is_some() || is_idle_now(game, overlord)
+        })
+        .await;
+        if !overlord.exists() {
+            log.line(game.frame_count(), &format!("scout: overlord #{} lost", overlord.id()));
+            return;
+        }
+        match enemy_in_sight(game, overlord) {
+            Some(enemy) => {
+                let sighted = Enemy { location: enemy.tile_position(), race: enemy.player().race() };
+                intel.note_enemy(sighted);
+                log.line(
+                    game.frame_count(),
+                    &format!(
+                        "scout: enemy sighted at {},{}, race {}",
+                        sighted.location.x,
+                        sighted.location.y,
+                        sighted.race.name()
+                    ),
+                );
+            }
+            None => log.line(game.frame_count(), "scout: far side reached, nothing sighted"),
+        }
+        if let Err(error) = overlord.move_to(home) {
+            log.line(game.frame_count(), &format!("scout: move failed: {error}"));
+            return;
+        }
+        log.line(game.frame_count(), "scout: turning back");
+        until(game, |game| !overlord.exists() || is_idle_now(game, overlord)).await;
+        let end = if overlord.exists() { "back home" } else { "lost" };
+        log.line(game.frame_count(), &format!("scout: overlord #{} {end}", overlord.id()));
+    });
 
     // `build` waits for the 200 minerals and a drone by itself.
     let pool = build(game, UnitType::ZERG_SPAWNING_POOL, &logger).await;
     until(game, |_| pool.is_completed()).await;
     logger.line(game.frame_count(), "pool: completed");
+}
+
+/// Waits for an own unit of the type and hands it over.
+async fn wait_for<'game>(game: Game<'game>, unit_type: UnitType) -> Unit<'game> {
+    until(game, |game| own_unit(game, unit_type).is_some()).await;
+    own_unit(game, unit_type).expect("waited for this unit")
 }
 
 /// Builds a structure a drone morphs into, near the start location. Waits
@@ -238,17 +297,37 @@ fn is_drone(unit: Unit<'_>) -> bool {
     unit.exists() && unit.unit_type().is_worker()
 }
 
-/// A drone nobody ordered recently: a command applies after `latency_frames`
-/// frames, until then the drone still reads as idle.
+/// A drone nobody ordered recently: free to mine or to build.
 fn is_free(game: Game<'_>, unit: Unit<'_>) -> bool {
-    is_drone(unit)
-        && unit.is_completed()
-        && !unit.is_morphing()
-        && unit.is_idle()
-        && unit.last_command_frame() + game.latency_frames() <= game.frame_count()
+    is_drone(unit) && unit.is_completed() && !unit.is_morphing() && is_idle_now(game, unit)
 }
 
-/// The own drones that exist.
+/// Idle with no fresh order: a command applies after `latency_frames` frames,
+/// until then the unit still reads as idle.
+fn is_idle_now(game: Game<'_>, unit: Unit<'_>) -> bool {
+    unit.is_idle() && unit.last_command_frame() + game.latency_frames() <= game.frame_count()
+}
+
+/// The far side of the map seen from home: the same row at the opposite
+/// edge. A start on the left half goes right, one on the right half goes left.
+fn far_side(game: Game<'_>, from: Position) -> Position {
+    let me = game.self_player().expect("the bot plays a match, not a replay");
+    let edge = if me.start_location().x < game.map_width() / 2 {
+        (game.map_width() - EDGE_MARGIN) * 32
+    } else {
+        EDGE_MARGIN * 32
+    };
+    Position::new(edge, from.y)
+}
+
+/// The first enemy unit or building in the overlord's sight.
+fn enemy_in_sight<'game>(game: Game<'game>, overlord: Unit<'game>) -> Option<Unit<'game>> {
+    let me = game.self_player().expect("the bot plays a match, not a replay");
+    overlord
+        .units_in_radius(UnitType::ZERG_OVERLORD.sight_range() * 32)
+        .find(|unit| unit.exists() && unit.player().is_enemy(me))
+}
+
 /// The own units that exist.
 fn own_units<'game>(game: Game<'game>) -> impl Iterator<Item = Unit<'game>> + 'game {
     let me = game.self_player().expect("the bot plays a match, not a replay");

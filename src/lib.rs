@@ -1,5 +1,6 @@
 //! The ZZZBot-rs bot: a StarCraft: Brood War AI module built on bwapi-rs.
 //! The strategy is async tasks on `reactor`.
+mod intel;
 mod log;
 mod reactor;
 mod tasks;
@@ -7,6 +8,7 @@ mod tasks;
 use std::rc::Rc;
 
 use bwapi::{Bot, Color, Context, CoordinateType, TextColor, UnitSet};
+use intel::Intel;
 use log::Logger;
 use reactor::Reactor;
 use tasks::{heartbeat, strategy};
@@ -21,6 +23,8 @@ pub struct ZzzBot<'game> {
     own_units: UnitSet<'game>,
     /// Decision-point log, truncated at match start. Shared with the tasks.
     logger: Rc<Logger>,
+    /// What the scouts learned about the enemy. Shared with the tasks.
+    intel: Intel,
     /// The async tasks, polled once per frame.
     reactor: Reactor<'game>,
 }
@@ -50,6 +54,17 @@ impl<'game> ZzzBot<'game> {
             me.gas(),
         );
         game.draw_text(CoordinateType::Screen, 10, 26, &supply);
+
+        let enemy = match self.intel.enemy() {
+            Some(enemy) => format!(
+                "enemy {} at {},{}",
+                enemy.race.name(),
+                enemy.location.x,
+                enemy.location.y
+            ),
+            None => String::from("enemy: not scouted"),
+        };
+        game.draw_text(CoordinateType::Screen, 10, 34, &enemy);
     }
 }
 
@@ -71,10 +86,11 @@ impl<'game> Bot<'game> for ZzzBot<'game> {
 
         let reactor = Reactor::new();
         let spawner = reactor.spawner();
+        let intel = Intel::default();
         spawner.spawn(heartbeat(game, logger.clone()));
-        spawner.spawn(strategy(game, logger.clone(), spawner.clone()));
+        spawner.spawn(strategy(game, logger.clone(), spawner.clone(), intel.clone()));
 
-        ZzzBot { name, own_units: me.units(), logger, reactor }
+        ZzzBot { name, own_units: me.units(), logger, intel, reactor }
     }
 
     fn on_end(self, cx: Context<'_, 'game>, is_winner: bool) {
