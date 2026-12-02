@@ -3,7 +3,7 @@
 
 use std::{cell::RefCell, collections::HashMap, fmt, rc::Rc};
 
-use bwapi::{Error, Game, Position, Unit, UnitQuery, UnitType};
+use bwapi::{Error, Game, Position, TilePosition, Unit, UnitQuery, UnitType};
 
 use crate::{
     intel::{Enemy, Intel},
@@ -117,8 +117,8 @@ pub async fn strategy<'game>(game: Game<'game>, logger: Rc<Logger>, spawner: Spa
     logger.line(game.frame_count(), "pool: completed");
 }
 
-/// The overlord scout: to the point where the nearest enemy start location
-/// enters sight, note the first enemy sighted there, back home.
+/// The overlord scout: toward the nearest enemy start location, turn back
+/// at the first enemy sighted or once a start location enters sight.
 async fn scout<'game>(
     game: Game<'game>,
     overlord: Unit<'game>,
@@ -127,9 +127,26 @@ async fn scout<'game>(
 ) -> Result<(), ScoutError> {
     let home = overlord.position();
     let target = sight_point(game, home);
-    let seen = move_to(game, overlord, target, &log, |game| enemy_in_sight(game, overlord)).await?;
+    let mine = game
+        .self_player()
+        .expect("the bot plays a match, not a replay")
+        .start_location();
+    let locations = game
+        .start_locations()
+        .iter()
+        .map(|tile| format!("{},{}{}", tile.x, tile.y, if *tile == mine { "*" } else { "" }))
+        .collect::<Vec<_>>()
+        .join(" ");
+    log.line(game.frame_count(), &format!("scout: start locations {locations}"));
+    let seen = move_to(game, overlord, target, &log, |game| {
+        enemy_in_sight(game, overlord).map_or_else(
+            || start_location_in_sight(game, overlord).map(Seen::Location),
+            |enemy| Some(Seen::Enemy(enemy)),
+        )
+    })
+    .await?;
     match seen {
-        Some(enemy) => {
+        Some(Seen::Enemy(enemy)) => {
             let sighted = Enemy { location: enemy.tile_position(), race: enemy.player().race() };
             intel.note_enemy(sighted);
             log.line(
@@ -142,9 +159,15 @@ async fn scout<'game>(
                 ),
             );
         }
+        Some(Seen::Location(tile)) => {
+            log.line(
+                game.frame_count(),
+                &format!("scout: start location {},{} checked, nothing sighted", tile.x, tile.y),
+            );
+        }
         None => log.line(game.frame_count(), "scout: start location checked, nothing sighted"),
     }
-    move_to(game, overlord, home, &log, |_| None).await?;
+    move_to(game, overlord, home, &log, |_| None::<TilePosition>).await?;
     log.line(
         game.frame_count(),
         &format!("scout: overlord #{} back home", overlord.id()),
@@ -152,17 +175,35 @@ async fn scout<'game>(
     Ok(())
 }
 
+/// What ends the scout's outbound trip: an enemy unit in sight, or an
+/// empty enemy start location coming into sight.
+enum Seen<'game> {
+    Enemy(Unit<'game>),
+    Location(TilePosition),
+}
+
+/// The first enemy start location within the overlord's sight.
+fn start_location_in_sight<'game>(game: Game<'game>, overlord: Unit<'game>) -> Option<TilePosition> {
+    let sight = UnitType::ZERG_OVERLORD.sight_range() * 32;
+    game.start_locations().iter().copied().find(|tile| {
+        overlord
+            .position()
+            .distance_squared(Position::new(tile.x * 32 + 16, tile.y * 32 + 16))
+            <= sight * sight
+    })
+}
+
 /// Orders the unit to move and awaits the whole trip. The order being
 /// refused and the unit dying mid-trip are errors; the trip ends with the
-/// enemy `watch` sights on the way, or `None` once the unit idles at the
-/// target.
-async fn move_to<'game>(
+/// first value `watch` yields on the way, or `None` once the unit idles at
+/// the target.
+async fn move_to<'game, T>(
     game: Game<'game>,
     unit: Unit<'game>,
     target: Position,
     log: &Logger,
-    mut watch: impl FnMut(Game<'game>) -> Option<Unit<'game>>,
-) -> Result<Option<Unit<'game>>, ScoutError> {
+    mut watch: impl FnMut(Game<'game>) -> Option<T>,
+) -> Result<Option<T>, ScoutError> {
     let id = unit.id();
     unit.move_to(target).map_err(ScoutError::Order)?;
     log.line(
