@@ -1,6 +1,7 @@
-//! Deploys the bot into a StarCraft installation's `bw_data` folder:
-//! BWAPI.dll, the polished `bwapi.ini`, `bwheadless.exe`, the maps,
-//! and the built bot DLL under `bwapi-data/ai`.
+//! Deploys the bot into a StarCraft installation's standard layout:
+//! `BWAPI.dll` and the bot DLL into `bwapi-data`, the bundled ini options
+//! into `bwapi-data/bwapi.ini`, `bwheadless.exe` and the maps into the
+//! game root, then launches a match through bwheadless.
 
 use std::{
     env, fs,
@@ -26,19 +27,19 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let scbw = scbw_dir()?;
     let dll = find_bot_dll()?;
-    let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("bw_data");
+    let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("bw_stuff");
     if !bundle.is_dir() {
-        return Err(format!("bundled bw_data not found: {}", bundle.display()));
+        return Err(format!("bundled bw_stuff not found: {}", bundle.display()));
     }
 
-    let dest = scbw.join("bw_data");
-    let ai_dir = dest.join("bwapi-data").join("ai");
+    let data = scbw.join("bwapi-data");
+    let ai_dir = data.join("ai");
     fs::create_dir_all(&ai_dir).map_err(|e| format!("cannot create {}: {e}", ai_dir.display()))?;
 
-    install_file(&bundle.join("BWAPI.dll"), &dest.join("BWAPI.dll"))?;
-    install_file(&bundle.join("bwapi.ini"), &dest.join("bwapi.ini"))?;
-    install_if_absent(&bundle.join("bwheadless.exe"), &dest.join("bwheadless.exe"))?;
-    sync_maps(&bundle, &dest)?;
+    install_file(&bundle.join("BWAPI.dll"), &data.join("BWAPI.dll"))?;
+    write_options(&bundle.join("bwapi.ini"), &data.join("bwapi.ini"))?;
+    install_if_absent(&bundle.join("bwheadless.exe"), &scbw.join("bwheadless.exe"))?;
+    sync_maps(&bundle, &scbw)?;
 
     // Deployed under the package name: cargo names the artifact with `_`,
     // the bot is known with `-`.
@@ -47,29 +48,24 @@ fn run() -> Result<(), String> {
     println!("bot: {} -> {}", dll.display(), bot.display());
 
     println!();
-    run_game(&scbw, &dest)
+    run_game(&scbw)
 }
 
-/// Launches the game through bwheadless: from the game root, with the
-/// bundled BWAPI.dll. `-e` needs an absolute path: bwheadless does not
-/// resolve a relative exe name. The game process runs with the game root
-/// as its current directory, so every path inside `bwapi.ini` starts with
-/// `bw_data/`; BWAPI itself is pointed at the ini through the
-/// `BWAPI_CONFIG_INI` environment variable, otherwise it would read the
-/// one in `bwapi-data` beside StarCraft.exe (Config.h: `GetModuleFileNameA
-/// (NULL)` + `bwapi-data`). `--headful` keeps the window visible.
-fn run_game(scbw: &Path, dest: &Path) -> Result<(), String> {
-    let bwheadless = dest.join("bwheadless.exe");
+/// Launches the game through bwheadless: from the game root, loading the
+/// BWAPI.dll beside StarCraft.exe's `bwapi-data`. `-e` needs an absolute
+/// path: bwheadless does not resolve a relative exe name. The game process
+/// runs with the game root as its current directory, so `ai=`, `map=` and
+/// `save_replay` in `bwapi.ini` are relative to it. `--headful` keeps the
+/// window visible for the bot overlay.
+fn run_game(scbw: &Path) -> Result<(), String> {
+    let bwheadless = scbw.join("bwheadless.exe");
     let status = Command::new(&bwheadless)
         .current_dir(scbw)
-        .env("BWAPI_CONFIG_INI", dest.join("bwapi.ini"))
-        .args([
-            "-e".as_ref(),
-            scbw.join("StarCraft.exe").as_os_str(),
-            "-l".as_ref(),
-            "bw_data/BWAPI.dll".as_ref(),
-            "--headful".as_ref(),
-        ])
+        .arg("-e")
+        .arg(scbw.join("StarCraft.exe"))
+        .arg("-l")
+        .arg("bwapi-data/BWAPI.dll")
+        .arg("--headful")
         .status()
         .map_err(|e| format!("cannot run {}: {e}", bwheadless.display()))?;
     if !status.success() {
@@ -103,39 +99,27 @@ fn scbw_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// Copies a bundled file over the destination one, comparing by checksum.
-/// Identical bytes are left alone. A differing destination file is backed
+/// Copies a bundled file over the destination one, comparing bytes.
+/// Identical files are left alone. A differing destination file is backed
 /// up as `<name>.bak` first, and the backup is written once: it keeps the
 /// file that was there before the very first deploy, later deploys never
 /// overwrite it.
 fn install_file(source: &Path, target: &Path) -> Result<(), String> {
     let name = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    if target.is_file() && !files_differ(source, target)? {
-        println!("{name}: already in place");
-        return Ok(());
-    }
     if target.is_file() {
-        // `with_extension` would replace `ini`, the suffix is appended instead.
-        let backup = {
-            let mut name = target.to_path_buf().into_os_string();
-            name.push(".bak");
-            PathBuf::from(name)
-        };
-        if backup.is_file() {
-            println!("{name}: backup {} kept", backup.display());
-        } else {
-            fs::copy(target, &backup)
-                .map_err(|e| format!("cannot back up {} to {}: {e}", target.display(), backup.display()))?;
-            println!("{name}: previous saved as {}", backup.display());
+        if !files_differ(source, target)? {
+            println!("{name}: already in place");
+            return Ok(());
         }
+        backup_once(target)?;
     }
     fs::copy(source, target).map_err(|e| format!("cannot copy {} to {}: {e}", source.display(), target.display()))?;
     println!("{name}: {} -> {}", source.display(), target.display());
     Ok(())
 }
 
-/// Copies a bundled file only when the destination is missing: the file is
-/// never replaced, so `install_file` takes its no-backup copy path.
+/// Copies a bundled file only when the destination is missing: an absent
+/// target skips both the comparison and the backup in `install_file`.
 fn install_if_absent(source: &Path, target: &Path) -> Result<(), String> {
     if target.is_file() {
         println!("{}: already in place", target.display());
@@ -144,12 +128,128 @@ fn install_if_absent(source: &Path, target: &Path) -> Result<(), String> {
     install_file(source, target)
 }
 
+/// Saves `file` as `file.bak` if no backup exists yet.
+fn backup_once(file: &Path) -> Result<(), String> {
+    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    // `with_extension` would replace `ini`, the suffix is appended instead.
+    let backup = {
+        let mut path = file.to_path_buf().into_os_string();
+        path.push(".bak");
+        PathBuf::from(path)
+    };
+    if backup.is_file() {
+        println!("{name}: backup {} kept", backup.display());
+    } else {
+        fs::copy(file, &backup)
+            .map_err(|e| format!("cannot back up {} to {}: {e}", file.display(), backup.display()))?;
+        println!("{name}: previous saved as {}", backup.display());
+    }
+    Ok(())
+}
+
 /// Byte comparison stands in for a version check: any difference means a
 /// different file worth keeping.
 fn files_differ(a: &Path, b: &Path) -> Result<bool, String> {
     let left = fs::read(a).map_err(|e| format!("cannot read {}: {e}", a.display()))?;
     let right = fs::read(b).map_err(|e| format!("cannot read {}: {e}", b.display()))?;
     Ok(left != right)
+}
+
+/// Applies the bundled ini options to the game's ini: reads both files,
+/// merges, and on change backs the target up once and writes it.
+fn write_options(source: &Path, target: &Path) -> Result<(), String> {
+    let source_text = fs::read_to_string(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+    let text = fs::read_to_string(target).map_err(|e| format!("cannot read {}: {e}", target.display()))?;
+    let Some(merged) = merge_options(&text, &parse_options(&source_text)) else {
+        println!("bwapi.ini: already up to date");
+        return Ok(());
+    };
+    backup_once(target)?;
+    fs::write(target, merged).map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+    Ok(())
+}
+
+/// Merges the options into the ini text: a key present as an active line
+/// under its section gets its value replaced, a missing key is appended
+/// after its section header (a missing section is appended whole). Line
+/// endings are kept, everything the options do not set is untouched.
+/// `None` when the text already matches.
+fn merge_options(text: &str, options: &[IniOption]) -> Option<String> {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+    let mut applied = vec![false; options.len()];
+    let mut changed = false;
+    let mut section = String::new();
+    for line in &mut lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].to_string();
+            continue;
+        }
+        let Some(eq) = trimmed.find('=') else {
+            continue;
+        };
+        let content_len = line.trim_end_matches(['\r', '\n']).len();
+        let key = trimmed[..eq].trim();
+        let value = trimmed[eq + 1..].trim();
+        for (i, (opt_section, opt_key, opt_value)) in options.iter().enumerate() {
+            if !applied[i] && *opt_section == section && opt_key == key {
+                applied[i] = true;
+                if value != *opt_value {
+                    *line = format!("{key}={opt_value}{}", &line[content_len..]);
+                    changed = true;
+                }
+                break;
+            }
+        }
+    }
+
+    // The keys that found no active line: after the section header, or a
+    // fresh section at the end.
+    for (i, (opt_section, opt_key, opt_value)) in options.iter().enumerate() {
+        if applied[i] {
+            continue;
+        }
+        let header = format!("[{opt_section}]");
+        match lines.iter().position(|line| line.trim() == header) {
+            Some(pos) => lines.insert(pos + 1, format!("{opt_key}={opt_value}{eol}")),
+            None => {
+                lines.push(String::from(eol));
+                lines.push(format!("{header}{eol}"));
+                lines.push(format!("{opt_key}={opt_value}{eol}"));
+            }
+        }
+        changed = true;
+    }
+
+    changed.then(|| lines.concat())
+}
+
+/// One `section`, `key` and `value` of an active `key=value` line.
+type IniOption = (String, String, String);
+
+/// The options of every active `key=value` line.
+fn parse_options(text: &str) -> Vec<IniOption> {
+    let mut options = Vec::new();
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].to_string();
+            continue;
+        }
+        if let Some(eq) = line.find('=') {
+            options.push((
+                section.clone(),
+                line[..eq].trim().to_string(),
+                line[eq + 1..].trim().to_string(),
+            ));
+        }
+    }
+    options
 }
 
 /// The freshly built DLL sits next to this executable in the cargo target dir.
@@ -165,10 +265,11 @@ fn find_bot_dll() -> Result<PathBuf, String> {
     Ok(dll)
 }
 
-/// Copies the bundled `maps` tree under `bw_data` without replacing existing files.
-fn sync_maps(bundle: &Path, dest: &Path) -> Result<(), String> {
+/// Copies the bundled `maps` tree into the game root without replacing
+/// existing files.
+fn sync_maps(bundle: &Path, scbw: &Path) -> Result<(), String> {
     let src = bundle.join("maps");
-    let dst = dest.join("maps");
+    let dst = scbw.join("maps");
     if !src.is_dir() {
         return Err(format!("bundled maps not found: {}", src.display()));
     }
@@ -204,4 +305,45 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(usize, usize), String> {
         }
     }
     Ok((copied, skipped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEMPLATE: &str = "; comment\r\n[ai]\r\n;ai=bwapi-data/AI/ExampleAIModule.dll\r\n[auto_menu]\r\nauto_menu=SINGLE_PLAYER\r\nmap=maps/old.scx\r\nrace=Terran\r\n[window]\r\nwidth=1024\r\nheight=768\r\n[starcraft]\r\nspeed_override=0\r\nseed_override=42\r\n";
+    const OPTIONS: &str = "[ai]\r\nai=bwapi-data/ai/reactor-bot.dll\r\n\r\n[auto_menu]\r\nmap=maps/sscai/(4)Andromeda.scx\r\nrace=Zerg\r\n\r\n[window]\r\nwidth=640\r\n\r\n[starcraft]\r\nspeed_override=1\r\n";
+
+    /// The merge keeps what the bundle does not set: the commented ai
+    /// template line, other keys, comments and line endings. The appended
+    /// `ai` key lands right under its section header. A second merge of
+    /// the merged text changes nothing.
+    #[test]
+    fn merge_options_merges_into_template() {
+        let options = parse_options(OPTIONS);
+        let merged = merge_options(TEMPLATE, &options).expect("the template differs from the options");
+        for line in [
+            "; comment",
+            ";ai=bwapi-data/AI/ExampleAIModule.dll",
+            "ai=bwapi-data/ai/reactor-bot.dll",
+            "auto_menu=SINGLE_PLAYER",
+            "map=maps/sscai/(4)Andromeda.scx",
+            "race=Zerg",
+            "width=640",
+            "height=768",
+            "speed_override=1",
+            "seed_override=42",
+        ] {
+            assert!(merged.lines().any(|l| l == line), "missing: {line}");
+        }
+        assert!(merged.contains("\r\n"), "line endings must be kept");
+    }
+
+    /// Matching text merges to nothing.
+    #[test]
+    fn merge_options_of_equal_text_is_none() {
+        let options = parse_options(OPTIONS);
+        let merged = merge_options(TEMPLATE, &options).expect("the template differs from the options");
+        assert!(merge_options(&merged, &options).is_none());
+    }
 }

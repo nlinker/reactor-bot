@@ -15,13 +15,12 @@ pub struct Logger {
 }
 
 impl Logger {
-    /// Creates the file (under `bw_data/bwapi-data` beside the game root,
-    /// the deploy layout, otherwise beside the current directory),
-    /// discarding the previous match's log. Errors stay silent: logging
-    /// must never break the bot.
+    /// Creates the file (in the BWAPI data dir when present, otherwise
+    /// beside the current directory), discarding the previous match's log.
+    /// Errors stay silent: logging must never break the bot.
     pub fn open() -> Logger {
         let name = log_name();
-        let file = File::create(format!("bw_data/bwapi-data/{name}"))
+        let file = File::create(format!("bwapi-data/{name}"))
             .or_else(|_| File::create(&name))
             .ok();
         Logger { file: RefCell::new(file) }
