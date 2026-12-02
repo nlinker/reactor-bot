@@ -1,9 +1,9 @@
 //! The strategy as async tasks. A task sees the game through `Game` and
 //! owned queries only, see the plan's frame rule.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, fmt, rc::Rc};
 
-use bwapi::{Game, Position, Unit, UnitQuery, UnitType};
+use bwapi::{Error, Game, Position, Unit, UnitQuery, UnitType};
 
 use crate::{
     intel::{Enemy, Intel},
@@ -108,54 +108,92 @@ pub async fn strategy<'game>(game: Game<'game>, logger: Rc<Logger>, spawner: Spa
     let log = logger.clone();
     let intel = intel.clone();
     spawner.spawn(async move {
-        let home = overlord.position();
-        let target = far_side(game, home);
-        if let Err(error) = overlord.move_to(target) {
-            log.line(game.frame_count(), &format!("scout: move failed: {error}"));
-            return;
+        if let Err(error) = scout(game, overlord, log.clone(), intel).await {
+            log.line(game.frame_count(), &format!("scout: {error}"));
         }
-        log.line(
-            game.frame_count(),
-            &format!("scout: overlord #{} goes to {},{}", overlord.id(), target.x, target.y),
-        );
-        until(game, |game| {
-            !overlord.exists() || enemy_in_sight(game, overlord).is_some() || is_idle_now(game, overlord)
-        })
-        .await;
-        if !overlord.exists() {
-            log.line(game.frame_count(), &format!("scout: overlord #{} lost", overlord.id()));
-            return;
-        }
-        match enemy_in_sight(game, overlord) {
-            Some(enemy) => {
-                let sighted = Enemy { location: enemy.tile_position(), race: enemy.player().race() };
-                intel.note_enemy(sighted);
-                log.line(
-                    game.frame_count(),
-                    &format!(
-                        "scout: enemy sighted at {},{}, race {}",
-                        sighted.location.x,
-                        sighted.location.y,
-                        sighted.race.name()
-                    ),
-                );
-            }
-            None => log.line(game.frame_count(), "scout: far side reached, nothing sighted"),
-        }
-        if let Err(error) = overlord.move_to(home) {
-            log.line(game.frame_count(), &format!("scout: move failed: {error}"));
-            return;
-        }
-        log.line(game.frame_count(), "scout: turning back");
-        until(game, |game| !overlord.exists() || is_idle_now(game, overlord)).await;
-        let end = if overlord.exists() { "back home" } else { "lost" };
-        log.line(game.frame_count(), &format!("scout: overlord #{} {end}", overlord.id()));
     });
 
     // `build` waits for the 200 minerals and a drone by itself.
     let pool = build(game, UnitType::ZERG_SPAWNING_POOL, &logger).await;
     until(game, |_| pool.is_completed()).await;
     logger.line(game.frame_count(), "pool: completed");
+}
+
+/// The overlord scout
+async fn scout<'game>(
+    game: Game<'game>,
+    overlord: Unit<'game>,
+    log: Rc<Logger>,
+    intel: Intel,
+) -> Result<(), ScoutError> {
+    let home = overlord.position();
+    let target = far_side(game, home);
+    let seen = move_to(game, overlord, target, &log, |game| enemy_in_sight(game, overlord)).await?;
+    match seen {
+        Some(enemy) => {
+            let sighted = Enemy { location: enemy.tile_position(), race: enemy.player().race() };
+            intel.note_enemy(sighted);
+            log.line(
+                game.frame_count(),
+                &format!(
+                    "scout: enemy sighted at {},{}, race {}",
+                    sighted.location.x,
+                    sighted.location.y,
+                    sighted.race.name()
+                ),
+            );
+        }
+        None => log.line(game.frame_count(), "scout: far side reached, nothing sighted"),
+    }
+    move_to(game, overlord, home, &log, |_| None).await?;
+    log.line(
+        game.frame_count(),
+        &format!("scout: overlord #{} back home", overlord.id()),
+    );
+    Ok(())
+}
+
+/// Orders the unit to move and awaits the whole trip. The order being
+/// refused and the unit dying mid-trip are errors; the trip ends with the
+/// enemy `watch` sights on the way, or `None` once the unit idles at the
+/// target.
+async fn move_to<'game>(
+    game: Game<'game>,
+    unit: Unit<'game>,
+    target: Position,
+    log: &Logger,
+    mut watch: impl FnMut(Game<'game>) -> Option<Unit<'game>>,
+) -> Result<Option<Unit<'game>>, ScoutError> {
+    let id = unit.id();
+    unit.move_to(target).map_err(ScoutError::Order)?;
+    log.line(
+        game.frame_count(),
+        &format!("scout: overlord #{id} goes to {},{}", target.x, target.y),
+    );
+    until(game, |game| {
+        !unit.exists() || is_idle_now(game, unit) || watch(game).is_some()
+    })
+    .await;
+    if !unit.exists() {
+        return Err(ScoutError::Lost(id));
+    }
+    Ok(watch(game))
+}
+
+/// Why the scout stops: the move order was refused or the overlord died
+/// mid-trip.
+enum ScoutError {
+    Order(Error),
+    Lost(i32),
+}
+
+impl fmt::Display for ScoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ScoutError::Order(error) => write!(f, "move failed: {error}"),
+            ScoutError::Lost(id) => write!(f, "overlord #{id} lost"),
+        }
+    }
 }
 
 /// Waits for an own unit of the type and hands it over.
