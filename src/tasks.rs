@@ -26,9 +26,6 @@ const RETRY_FRAMES: i32 = 300;
 /// Pause before a build place is looked for again when none fits.
 const PLACE_RETRY_FRAMES: i32 = 24;
 
-/// Distance from the map edge to the overlord's scouting goal (tiles).
-const EDGE_MARGIN: i32 = 4;
-
 /// Logs a line now and then: proof that the reactor ticks.
 pub async fn heartbeat<'game>(game: Game<'game>, logger: Rc<Logger>) {
     loop {
@@ -99,14 +96,15 @@ async fn miner<'game>(game: Game<'game>, drone: Unit<'game>, patches: Rc<RefCell
 /// The build order as one line: each step waits for what it needs, the
 /// mining runs beside it from the first depot on.
 pub async fn strategy<'game>(game: Game<'game>, logger: Rc<Logger>, spawner: Spawner<'game>, intel: Intel) {
+    let log = logger.clone();
+    let intel = intel.clone();
     // A completed depot to mine from.
     until(game, |game| own_units(game).any(is_completed_depot)).await;
     spawner.spawn(mine(game, logger.clone(), spawner.clone()));
 
-    // The overlord scouts the far side and turns back at the first enemy seen.
+    // The overlord scouts the nearest enemy start location and turns back
+    // at the first enemy seen.
     let overlord = wait_for(game, UnitType::ZERG_OVERLORD).await;
-    let log = logger.clone();
-    let intel = intel.clone();
     spawner.spawn(async move {
         if let Err(error) = scout(game, overlord, log.clone(), intel).await {
             log.line(game.frame_count(), &format!("scout: {error}"));
@@ -119,7 +117,8 @@ pub async fn strategy<'game>(game: Game<'game>, logger: Rc<Logger>, spawner: Spa
     logger.line(game.frame_count(), "pool: completed");
 }
 
-/// The overlord scout
+/// The overlord scout: to the point where the nearest enemy start location
+/// enters sight, note the first enemy sighted there, back home.
 async fn scout<'game>(
     game: Game<'game>,
     overlord: Unit<'game>,
@@ -127,7 +126,7 @@ async fn scout<'game>(
     intel: Intel,
 ) -> Result<(), ScoutError> {
     let home = overlord.position();
-    let target = far_side(game, home);
+    let target = sight_point(game, home);
     let seen = move_to(game, overlord, target, &log, |game| enemy_in_sight(game, overlord)).await?;
     match seen {
         Some(enemy) => {
@@ -143,7 +142,7 @@ async fn scout<'game>(
                 ),
             );
         }
-        None => log.line(game.frame_count(), "scout: far side reached, nothing sighted"),
+        None => log.line(game.frame_count(), "scout: start location checked, nothing sighted"),
     }
     move_to(game, overlord, home, &log, |_| None).await?;
     log.line(
@@ -346,16 +345,30 @@ fn is_idle_now(game: Game<'_>, unit: Unit<'_>) -> bool {
     unit.is_idle() && unit.last_command_frame() + game.latency_frames() <= game.frame_count()
 }
 
-/// The far side of the map seen from home: the same row at the opposite
-/// edge. A start on the left half goes right, one on the right half goes left.
-fn far_side(game: Game<'_>, from: Position) -> Position {
+/// The closest point to `from` at which the nearest enemy start location
+/// enters the overlord's sight: on the straight line to it, one sight
+/// range short of the location. Start locations share the map side with
+/// each other, so the line runs along the side instead of cutting through
+/// the middle, and the location is seen from it without flying over it.
+fn sight_point(game: Game<'_>, from: Position) -> Position {
     let me = game.self_player().expect("the bot plays a match, not a replay");
-    let edge = if me.start_location().x < game.map_width() / 2 {
-        (game.map_width() - EDGE_MARGIN) * 32
-    } else {
-        EDGE_MARGIN * 32
-    };
-    Position::new(edge, from.y)
+    let sight = UnitType::ZERG_OVERLORD.sight_range() * 32;
+    let nearest = game
+        .start_locations()
+        .iter()
+        .filter(|tile| **tile != me.start_location())
+        .map(|tile| Position::new(tile.x * 32 + 16, tile.y * 32 + 16))
+        .min_by_key(|cand| from.distance_squared(*cand))
+        .expect("a start location besides our own");
+    let dx = f64::from(from.x - nearest.x);
+    let dy = f64::from(from.y - nearest.y);
+    let dist = dx.hypot(dy);
+    // Already seen: the sight point is the location itself.
+    if dist <= f64::from(sight) {
+        return nearest;
+    }
+    let k = f64::from(sight) / dist;
+    Position::new(nearest.x + (dx * k) as i32, nearest.y + (dy * k) as i32)
 }
 
 /// The first enemy unit or building in the overlord's sight.
