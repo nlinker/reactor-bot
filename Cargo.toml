@@ -14,5 +14,8 @@ crate-type = ["cdylib"]
 name = "deploy"
 path = "src/main.rs"
 
+[build-dependencies]
+time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
+
 [dependencies]
 bwapi = { path = "../bwapi-rs/crates/bwapi" }

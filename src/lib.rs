@@ -1,5 +1,3 @@
-//! The ZZZBot-rs bot: a StarCraft: Brood War AI module built on bwapi-rs.
-//! The strategy is async tasks on `reactor`.
 mod intel;
 mod log;
 mod reactor;
@@ -17,7 +15,7 @@ use tasks::{heartbeat, strategy};
 const LOCAL_SPEED_START: i32 = 1;
 
 /// The bot of one match: the tasks and what they share.
-pub struct ZzzBot<'game> {
+pub struct ReactorBot<'game> {
     name: String,
     /// Live set descriptor: valid for the whole match, read through a `Context`.
     own_units: UnitSet<'game>,
@@ -29,15 +27,15 @@ pub struct ZzzBot<'game> {
     reactor: Reactor<'game>,
 }
 
-impl<'game> ZzzBot<'game> {
+impl<'game> ReactorBot<'game> {
     /// Overlay: frame, units, resources.
     fn draw_stats(&self, cx: Context<'_, 'game>) {
         let game = cx.game();
         let message = format!(
-            "{}Frame {} (build {}){}, own units {}",
+            "{}build: {}, frame: {}{}, own units {}",
             TextColor::Green,
+            env!("BUILD_LOCAL_TIME"),
             game.frame_count(),
-            env!("BUILD_UNIX_TIME"),
             TextColor::Default,
             self.own_units.len(cx),
         );
@@ -68,10 +66,10 @@ impl<'game> ZzzBot<'game> {
     }
 }
 
-impl<'game> Bot<'game> for ZzzBot<'game> {
+impl<'game> Bot<'game> for ReactorBot<'game> {
     fn on_start(cx: Context<'_, 'game>) -> Self {
         let game = cx.game();
-        let name = String::from("ZZZBot-rs");
+        let name = String::from("Reactor-bot");
         game.send_text(&format!("Hello from Rust! {name} reporting in"));
 
         // Fast-forward, single player only.
@@ -90,7 +88,7 @@ impl<'game> Bot<'game> for ZzzBot<'game> {
         spawner.spawn(heartbeat(game, logger.clone()));
         spawner.spawn(strategy(game, logger.clone(), spawner.clone(), intel.clone()));
 
-        ZzzBot { name, own_units: me.units(), logger, intel, reactor }
+        ReactorBot { name, own_units: me.units(), logger, intel, reactor }
     }
 
     fn on_end(self, cx: Context<'_, 'game>, is_winner: bool) {
@@ -109,4 +107,4 @@ impl<'game> Bot<'game> for ZzzBot<'game> {
     }
 }
 
-bwapi::bot!(ZzzBot);
+bwapi::bot!(ReactorBot);
