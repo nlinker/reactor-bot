@@ -1,6 +1,7 @@
 mod intel;
 mod log;
 mod reactor;
+mod strategy;
 mod tasks;
 
 use std::rc::Rc;
@@ -9,7 +10,7 @@ use bwapi::{Bot, Color, Context, CoordinateType, TextColor, UnitSet};
 use intel::Intel;
 use log::Logger;
 use reactor::Reactor;
-use tasks::{heartbeat, strategy};
+use tasks::heartbeat;
 
 /// Game speed from the first frame on.
 const LOCAL_SPEED_START: i32 = 1;
@@ -86,7 +87,7 @@ impl<'game> Bot<'game> for ReactorBot<'game> {
         let spawner = reactor.spawner();
         let intel = Intel::default();
         spawner.spawn(heartbeat(game, logger.clone()));
-        spawner.spawn(strategy(game, logger.clone(), spawner.clone(), intel.clone()));
+        spawner.spawn(strategy::strategy(game, logger.clone(), spawner.clone(), intel.clone()));
 
         ReactorBot { name, own_units: me.units(), logger, intel, reactor }
     }

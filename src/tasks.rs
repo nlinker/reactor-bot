@@ -93,33 +93,9 @@ async fn miner<'game>(game: Game<'game>, drone: Unit<'game>, patches: Rc<RefCell
     }
 }
 
-/// The build order as one line: each step waits for what it needs, the
-/// mining runs beside it from the first depot on.
-pub async fn strategy<'game>(game: Game<'game>, logger: Rc<Logger>, spawner: Spawner<'game>, intel: Intel) {
-    let log = logger.clone();
-    let intel = intel.clone();
-    // A completed depot to mine from.
-    until(game, |game| own_units(game).any(is_completed_depot)).await;
-    spawner.spawn(mine(game, logger.clone(), spawner.clone()));
-
-    // The overlord scouts the nearest enemy start location and turns back
-    // at the first enemy seen.
-    let overlord = wait_for(game, UnitType::ZERG_OVERLORD).await;
-    spawner.spawn(async move {
-        if let Err(error) = scout(game, overlord, log.clone(), intel).await {
-            log.line(game.frame_count(), &format!("scout: {error}"));
-        }
-    });
-
-    // `build` waits for the 200 minerals and a drone by itself.
-    let pool = build(game, UnitType::ZERG_SPAWNING_POOL, &logger).await;
-    until(game, |_| pool.is_completed()).await;
-    logger.line(game.frame_count(), "pool: completed");
-}
-
 /// The overlord scout: toward the nearest enemy start location, turn back
 /// at the first enemy sighted or once a start location enters sight.
-async fn scout<'game>(
+pub async fn scout<'game>(
     game: Game<'game>,
     overlord: Unit<'game>,
     log: Rc<Logger>,
@@ -243,7 +219,7 @@ async fn move_to<'game, T>(
 
 /// Why the scout stops: the move order was refused or the overlord died
 /// mid-trip.
-enum ScoutError {
+pub enum ScoutError {
     Order(Error),
     Lost(i32),
 }
@@ -258,7 +234,7 @@ impl fmt::Display for ScoutError {
 }
 
 /// Waits for an own unit of the type and hands it over.
-async fn wait_for<'game>(game: Game<'game>, unit_type: UnitType) -> Unit<'game> {
+pub async fn wait_for<'game>(game: Game<'game>, unit_type: UnitType) -> Unit<'game> {
     until(game, |game| own_unit(game, unit_type).is_some()).await;
     own_unit(game, unit_type).expect("waited for this unit")
 }
@@ -345,7 +321,7 @@ fn own_unit<'game>(game: Game<'game>, unit_type: UnitType) -> Option<Unit<'game>
 }
 
 /// A completed own depot: the drones mine from here.
-fn is_completed_depot(unit: Unit<'_>) -> bool {
+pub fn is_completed_depot(unit: Unit<'_>) -> bool {
     unit.is_completed() && unit.unit_type().is_resource_depot()
 }
 
@@ -443,7 +419,7 @@ fn enemy_in_sight<'game>(game: Game<'game>, overlord: Unit<'game>) -> Option<Uni
 }
 
 /// The own units that exist.
-fn own_units<'game>(game: Game<'game>) -> impl Iterator<Item = Unit<'game>> + 'game {
+pub fn own_units<'game>(game: Game<'game>) -> impl Iterator<Item = Unit<'game>> + 'game {
     let me = game.self_player().expect("the bot plays a match, not a replay");
     all_units(game).filter(move |unit| unit.exists() && unit.player() == me)
 }
