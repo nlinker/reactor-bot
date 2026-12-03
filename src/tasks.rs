@@ -320,11 +320,6 @@ fn own_unit<'game>(game: Game<'game>, unit_type: UnitType) -> Option<Unit<'game>
     own_units(game).find(|unit| unit.unit_type() == unit_type)
 }
 
-/// A completed own depot: the drones mine from here.
-pub fn is_completed_depot(unit: Unit<'_>) -> bool {
-    unit.is_completed() && unit.unit_type().is_resource_depot()
-}
-
 /// The mineral patches by the completed own depots and the drones on each.
 #[derive(Default)]
 struct Patches<'game> {

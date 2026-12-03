@@ -8,16 +8,14 @@ use crate::{
     intel::Intel,
     log::Logger,
     reactor::{Spawner, until},
-    tasks::{build, is_completed_depot, mine, own_units, scout, wait_for},
+    tasks::{build, mine, scout, wait_for},
 };
 
 /// The build order as one line: each step waits for what it needs, the
-/// mining runs beside it from the first depot on.
+/// mining runs beside it from the first frame on.
 pub async fn strategy<'game>(game: Game<'game>, logger: Rc<Logger>, spawner: Spawner<'game>, intel: Intel) {
     let log = logger.clone();
     let intel = intel.clone();
-    // A completed depot to mine from.
-    until(game, |game| own_units(game).any(is_completed_depot)).await;
     spawner.spawn(mine(game, logger.clone(), spawner.clone()));
 
     // The overlord scouts the nearest enemy start location and turns back
