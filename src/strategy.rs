@@ -8,12 +8,18 @@ use crate::{
     intel::Intel,
     log::Logger,
     reactor::{Spawner, until},
-    tasks::{build, mine, scout, wait_for},
+    tasks::{BuildError, mine, scout, wait_for, wait_then_morph},
 };
 
 /// The build order as one line: each step waits for what it needs, the
-/// mining runs beside it from the first frame on.
-pub async fn strategy<'game>(game: Game<'game>, logger: Rc<Logger>, spawner: Spawner<'game>, intel: Intel) {
+/// mining runs beside it from the first frame on. A failing step ends the
+/// task, the error is logged at the spawn site.
+pub async fn strategy<'game>(
+    game: Game<'game>,
+    logger: Rc<Logger>,
+    spawner: Spawner<'game>,
+    intel: Intel,
+) -> Result<(), BuildError> {
     let log = logger.clone();
     let intel = intel.clone();
     spawner.spawn(mine(game, logger.clone(), spawner.clone()));
@@ -27,8 +33,10 @@ pub async fn strategy<'game>(game: Game<'game>, logger: Rc<Logger>, spawner: Spa
         }
     });
 
-    // `build` waits for the 200 minerals and a drone by itself.
-    let pool = build(game, UnitType::ZERG_SPAWNING_POOL, &logger).await;
+    // The pool: the minerals, the drone, the trip. Only then are the
+    // minerals spent.
+    let pool = wait_then_morph(game, UnitType::ZERG_SPAWNING_POOL, &logger).await?;
     until(game, |_| pool.is_completed()).await;
     logger.line(game.frame_count(), "pool: completed");
+    Ok(())
 }
