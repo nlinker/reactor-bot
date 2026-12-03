@@ -23,7 +23,7 @@ const MINERAL_DEPOT_RADIUS: i32 = 10 * 32;
 /// Pause before a gather order is tried again after a failure.
 const RETRY_FRAMES: i32 = 300;
 
-/// The pool price, hardcoded while it is the only building the bot orders.
+/// The pool price.
 const POOL_MINERALS: i32 = 200;
 
 /// Logs a line now and then: proof that the reactor ticks.
@@ -235,13 +235,14 @@ impl fmt::Display for ScoutError {
 
 /// Why building a structure fails: no drone to build with, no place by the
 /// start location, the order refused, the drone lost or the order dead on
-/// the way.
+/// the way, a train order refused.
 pub enum BuildError {
     NoDrone,
     NoPlace,
     Order(Error),
     Lost(i32),
     OrderDied(i32),
+    Train(Error),
 }
 
 impl fmt::Display for BuildError {
@@ -252,6 +253,7 @@ impl fmt::Display for BuildError {
             BuildError::Order(error) => write!(f, "build order failed: {error}"),
             BuildError::Lost(id) => write!(f, "builder #{id} lost"),
             BuildError::OrderDied(id) => write!(f, "builder #{id} idle again, order died"),
+            BuildError::Train(error) => write!(f, "train failed: {error}"),
         }
     }
 }
@@ -311,6 +313,18 @@ pub async fn wait_then_morph<'game>(
     }
     logger.line(game.frame_count(), &format!("{name}: started"));
     Ok(builder)
+}
+
+/// Waits for the minerals and the supply room, then orders the depot to
+/// train one unit of the type. The order being refused is an error.
+pub async fn train<'game>(game: Game<'game>, depot: Unit<'game>, unit_type: UnitType) -> Result<(), BuildError> {
+    let me = game.self_player().expect("the bot plays a match, not a replay");
+    until(game, |_| {
+        me.minerals() >= unit_type.mineral_price()
+            && me.supply_used() + unit_type.supply_required() <= me.supply_total()
+    })
+    .await;
+    depot.train(unit_type).map_err(BuildError::Train)
 }
 
 /// A drone to build with: completed and not morphing, the one nearest to
