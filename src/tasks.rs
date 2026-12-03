@@ -259,7 +259,7 @@ impl fmt::Display for BuildError {
 /// Waits for an own unit of the type and hands it over.
 pub async fn wait_for<'game>(game: Game<'game>, unit_type: UnitType) -> Unit<'game> {
     until(game, |game| own_unit(game, unit_type).is_some()).await;
-    own_unit(game, unit_type).expect("waited for this unit")
+    own_unit(game, unit_type).expect("unreachable: the same-frame query just found this unit")
 }
 
 /// Builds a structure a drone morphs into, near the start location: waits
