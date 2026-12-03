@@ -22,8 +22,8 @@ pub async fn strategy<'game>(game: Game<'game>, logger: Rc<Logger>, spawner: Spa
     // at the first enemy seen.
     let overlord = wait_for(game, UnitType::ZERG_OVERLORD).await;
     spawner.spawn(async move {
-        if let Err(error) = scout(game, overlord, log.clone(), intel).await {
-            log.line(game.frame_count(), &format!("scout: {error}"));
+        if let Err(e) = scout(game, overlord, log.clone(), intel).await {
+            log.line(game.frame_count(), &format!("scout: {e}"));
         }
     });
 
