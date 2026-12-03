@@ -315,16 +315,29 @@ pub async fn wait_then_morph<'game>(
     Ok(builder)
 }
 
-/// Waits for the minerals and the supply room, then orders the depot to
-/// train one unit of the type. The order being refused is an error.
-pub async fn train<'game>(game: Game<'game>, depot: Unit<'game>, unit_type: UnitType) -> Result<(), BuildError> {
+/// Waits for the minerals and the supply room, orders the depot to train
+/// one unit of the type and returns the egg that carries it. The order
+/// being refused is an error.
+pub async fn train<'game>(
+    game: Game<'game>,
+    depot: Unit<'game>,
+    unit_type: UnitType,
+) -> Result<Unit<'game>, BuildError> {
     let me = game.self_player().expect("the bot plays a match, not a replay");
     until(game, |_| {
         me.minerals() >= unit_type.mineral_price()
             && me.supply_used() + unit_type.supply_required() <= me.supply_total()
     })
     .await;
-    depot.train(unit_type).map_err(BuildError::Train)
+    depot.train(unit_type).map_err(BuildError::Train)?;
+    // The order lands after the latency frame, the egg follows the order.
+    until(game, |game| {
+        own_units(game).any(|unit| unit.unit_type() == UnitType::ZERG_EGG && unit.build_type() == unit_type)
+    })
+    .await;
+    Ok(own_units(game)
+        .find(|unit| unit.unit_type() == UnitType::ZERG_EGG && unit.build_type() == unit_type)
+        .expect("unreachable: the same-frame query just found this egg"))
 }
 
 /// A drone to build with: completed and not morphing, the one nearest to

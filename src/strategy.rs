@@ -35,8 +35,12 @@ pub async fn strategy<'game>(
     // One more drone: it will scout the corner the overlord does not.
     // Drones hatch from the hatchery, the pool cannot train.
     let hatchery = wait_for(game, UnitType::ZERG_HATCHERY).await;
-    train(game, hatchery, UnitType::ZERG_DRONE).await?;
+    let egg = train(game, hatchery, UnitType::ZERG_DRONE).await?;
     logger.line(game.frame_count(), "drone: ordered");
+    // The future drone rides inside the egg, hatching makes it a real unit.
+    let drone = egg.build_unit().expect("an egg always carries a unit");
+    until(game, |_| drone.exists() && drone.is_completed()).await;
+    logger.line(game.frame_count(), "drone: hatched");
 
     until(game, |_| pool.is_completed()).await;
     logger.line(game.frame_count(), "pool: completed");
