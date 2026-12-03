@@ -88,16 +88,12 @@ impl<'game> Bot<'game> for ReactorBot<'game> {
         let intel = Intel::default();
         spawner.spawn(heartbeat(game, logger.clone()));
         // A failed build order step ends the strategy, the error goes to the log.
-        {
-            let logger = logger.clone();
-            let spawner_ = spawner.clone();
-            let intel = intel.clone();
-            spawner.spawn(async move {
-                if let Err(error) = strategy::strategy(game, logger.clone(), spawner_, intel).await {
-                    logger.line(game.frame_count(), &format!("strategy: {error}"));
-                }
-            });
-        }
+        spawner.spawn_logged(
+            game,
+            logger.clone(),
+            "strategy",
+            strategy::strategy(game, logger.clone(), spawner.clone(), intel.clone()),
+        );
 
         ReactorBot { name, own_units: me.units(), logger, intel, reactor }
     }

@@ -2,6 +2,7 @@
 
 use std::{
     cell::RefCell,
+    fmt,
     future::Future,
     pin::Pin,
     rc::Rc,
@@ -10,6 +11,8 @@ use std::{
 };
 
 use bwapi::Game;
+
+use crate::log::Logger;
 
 /// A running task: how the reactor stores a future.
 pub type Task<'game> = Pin<Box<dyn Future<Output = ()> + 'game>>;
@@ -33,6 +36,22 @@ impl<'game> Spawner<'game> {
     /// Adds a task. It is polled from the next tick on.
     pub fn spawn(&self, task: impl Future<Output = ()> + 'game) {
         self.incoming.borrow_mut().push(Box::pin(task));
+    }
+
+    /// Adds a task that ends with `Result`: an `Err` goes to the log as
+    /// `{name}: {error}`, `Ok` passes silently.
+    pub fn spawn_logged<E: fmt::Display>(
+        &self,
+        game: Game<'game>,
+        logger: Rc<Logger>,
+        name: &'static str,
+        task: impl Future<Output = Result<(), E>> + 'game,
+    ) {
+        self.spawn(async move {
+            if let Err(error) = task.await {
+                logger.line(game.frame_count(), &format!("{name}: {error}"));
+            }
+        });
     }
 }
 

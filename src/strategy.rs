@@ -21,17 +21,12 @@ pub async fn strategy<'game>(
     intel: Intel,
 ) -> Result<(), BuildError> {
     let log = logger.clone();
-    let intel = intel.clone();
     spawner.spawn(mine(game, logger.clone(), spawner.clone()));
 
     // The overlord scouts the nearest enemy start location and turns back
     // at the first enemy seen.
     let overlord = wait_for(game, UnitType::ZERG_OVERLORD).await;
-    spawner.spawn(async move {
-        if let Err(e) = scout(game, overlord, log.clone(), intel).await {
-            log.line(game.frame_count(), &format!("scout: {e}"));
-        }
-    });
+    spawner.spawn_logged(game, log.clone(), "scout", scout(game, overlord, log.clone(), intel));
 
     // The pool: the minerals, the drone, the trip. Only then are the
     // minerals spent.
