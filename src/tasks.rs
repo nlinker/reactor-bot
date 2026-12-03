@@ -127,6 +127,17 @@ async fn scout<'game>(
 ) -> Result<(), ScoutError> {
     let home = overlord.position();
     let target = sight_point(game, home);
+    log.line(
+        game.frame_count(),
+        &format!(
+            "scout: home {},{} sight {} target {},{}",
+            home.x,
+            home.y,
+            UnitType::ZERG_OVERLORD.sight_range(),
+            target.x,
+            target.y
+        ),
+    );
     let mine = game
         .self_player()
         .expect("the bot plays a match, not a replay")
@@ -182,15 +193,25 @@ enum Seen<'game> {
     Location(TilePosition),
 }
 
-/// The first enemy start location within the overlord's sight.
+/// The first enemy start location within the overlord's sight. Our own one
+/// is excluded: the overlord spawns inside its sight range.
 fn start_location_in_sight<'game>(game: Game<'game>, overlord: Unit<'game>) -> Option<TilePosition> {
-    let sight = UnitType::ZERG_OVERLORD.sight_range() * 32;
-    game.start_locations().iter().copied().find(|tile| {
-        overlord
-            .position()
-            .distance_squared(Position::new(tile.x * 32 + 16, tile.y * 32 + 16))
-            <= sight * sight
-    })
+    // `sight_range` is already in pixels.
+    let sight = UnitType::ZERG_OVERLORD.sight_range();
+    let mine = game
+        .self_player()
+        .expect("the bot plays a match, not a replay")
+        .start_location();
+    game.start_locations()
+        .iter()
+        .copied()
+        .filter(|tile| *tile != mine)
+        .find(|tile| {
+            overlord
+                .position()
+                .distance_squared(Position::new(tile.x * 32 + 16, tile.y * 32 + 16))
+                <= sight * sight
+        })
 }
 
 /// Orders the unit to move and awaits the whole trip. The order being
@@ -393,7 +414,8 @@ fn is_idle_now(game: Game<'_>, unit: Unit<'_>) -> bool {
 /// the middle, and the location is seen from it without flying over it.
 fn sight_point(game: Game<'_>, from: Position) -> Position {
     let me = game.self_player().expect("the bot plays a match, not a replay");
-    let sight = UnitType::ZERG_OVERLORD.sight_range() * 32;
+    // `sight_range` is already in pixels.
+    let sight = UnitType::ZERG_OVERLORD.sight_range();
     let nearest = game
         .start_locations()
         .iter()
@@ -416,7 +438,7 @@ fn sight_point(game: Game<'_>, from: Position) -> Position {
 fn enemy_in_sight<'game>(game: Game<'game>, overlord: Unit<'game>) -> Option<Unit<'game>> {
     let me = game.self_player().expect("the bot plays a match, not a replay");
     overlord
-        .units_in_radius(UnitType::ZERG_OVERLORD.sight_range() * 32)
+        .units_in_radius(UnitType::ZERG_OVERLORD.sight_range())
         .find(|unit| unit.exists() && unit.player().is_enemy(me))
 }
 
