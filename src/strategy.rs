@@ -8,7 +8,7 @@ use crate::{
     intel::Intel,
     log::Logger,
     reactor::{Spawner, until},
-    tasks::{BuildError, mine, scout, train, wait_for, wait_then_morph},
+    tasks::{BuildError, mine, own_drones, scout, train, wait_for, wait_then_morph},
 };
 
 /// The build order as one line: each step waits for what it needs, the
@@ -35,11 +35,13 @@ pub async fn strategy<'game>(
     // One more drone: it will scout the corner the overlord does not.
     // Drones hatch from the hatchery, the pool cannot train.
     let hatchery = wait_for(game, UnitType::ZERG_HATCHERY).await;
-    let egg = train(game, hatchery, UnitType::ZERG_DRONE).await?;
+    let known = own_drones(game).collect::<Vec<_>>();
+    train(game, hatchery, UnitType::ZERG_DRONE).await?;
     logger.line(game.frame_count(), "drone: ordered");
-    // The future drone rides inside the egg, hatching makes it a real unit.
-    let drone = egg.build_unit().expect("an egg always carries a unit");
-    until(game, |_| drone.exists() && drone.is_completed()).await;
+    // The egg carries no unit handle until it hatches, so the hatch is
+    // seen as the first own drone unknown before the order. The handle
+    // comes with the trip to the corner.
+    until(game, |game| own_drones(game).any(|drone| !known.contains(&drone))).await;
     logger.line(game.frame_count(), "drone: hatched");
 
     until(game, |_| pool.is_completed()).await;

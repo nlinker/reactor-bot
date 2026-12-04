@@ -455,7 +455,7 @@ pub fn own_units<'game>(game: Game<'game>) -> impl Iterator<Item = Unit<'game>> 
     all_units(game).filter(move |unit| unit.exists() && unit.player() == me)
 }
 
-fn own_drones<'game>(game: Game<'game>) -> impl Iterator<Item = Unit<'game>> + 'game {
+pub fn own_drones<'game>(game: Game<'game>) -> impl Iterator<Item = Unit<'game>> + 'game {
     own_units(game).filter(|unit| unit.unit_type().is_worker())
 }
 
