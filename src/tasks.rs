@@ -100,7 +100,7 @@ pub async fn scout<'game>(
     overlord: Unit<'game>,
     log: Rc<Logger>,
     intel: Intel,
-) -> Result<(), ScoutError> {
+) -> Result<(), TravelError> {
     let home = overlord.position();
     let target = sight_point(game, home);
     log.line(
@@ -125,9 +125,41 @@ pub async fn scout<'game>(
         .collect::<Vec<_>>()
         .join(" ");
     log.line(game.frame_count(), &format!("scout: start locations {locations}"));
-    let seen = move_to(game, overlord, target, &log, |game| {
-        enemy_in_sight(game, overlord).map_or_else(
-            || start_location_in_sight(game, overlord).map(Seen::Location),
+    trip_and_report(game, overlord, target, home, &log, "scout", intel).await
+}
+
+/// The ground scout: walks to the enemy start location the overlord is not
+/// checking, turns back at the first enemy sighted or once a start
+/// location enters sight, then returns home.
+pub async fn recon<'game>(
+    game: Game<'game>,
+    drone: Unit<'game>,
+    log: Rc<Logger>,
+    intel: Intel,
+) -> Result<(), TravelError> {
+    let home = drone.position();
+    let Some(tile) = ground_scout_target(game) else {
+        log.line(game.frame_count(), "recon: no second start location to check");
+        return Ok(());
+    };
+    let target = Position::new(tile.x * 32 + 16, tile.y * 32 + 16);
+    trip_and_report(game, drone, target, home, &log, "recon", intel).await
+}
+
+/// The trip out, the report on what was seen and the trip home: shared by
+/// the flying and the walking scout.
+async fn trip_and_report<'game>(
+    game: Game<'game>,
+    unit: Unit<'game>,
+    target: Position,
+    home: Position,
+    log: &Logger,
+    label: &'static str,
+    intel: Intel,
+) -> Result<(), TravelError> {
+    let seen = move_to(game, unit, target, log, label, |game| {
+        enemy_in_sight(game, unit).map_or_else(
+            || start_location_in_sight(game, unit).map(Seen::Location),
             |enemy| Some(Seen::Enemy(enemy)),
         )
     })
@@ -139,7 +171,7 @@ pub async fn scout<'game>(
             log.line(
                 game.frame_count(),
                 &format!(
-                    "scout: enemy sighted at {},{}, race {}",
+                    "{label}: enemy sighted at {},{}, race {}",
                     sighted.location.x,
                     sighted.location.y,
                     sighted.race.name()
@@ -149,17 +181,39 @@ pub async fn scout<'game>(
         Some(Seen::Location(tile)) => {
             log.line(
                 game.frame_count(),
-                &format!("scout: start location {},{} checked, nothing sighted", tile.x, tile.y),
+                &format!("{label}: start location {},{} checked, nothing sighted", tile.x, tile.y),
             );
         }
-        None => log.line(game.frame_count(), "scout: start location checked, nothing sighted"),
+        None => log.line(
+            game.frame_count(),
+            &format!("{label}: start location checked, nothing sighted"),
+        ),
     }
-    move_to(game, overlord, home, &log, |_| None::<TilePosition>).await?;
-    log.line(
-        game.frame_count(),
-        &format!("scout: overlord #{} back home", overlord.id()),
-    );
+    move_to(game, unit, home, log, label, |_| None::<TilePosition>).await?;
+    log.line(game.frame_count(), &format!("{label}: #{} back home", unit.id()));
     Ok(())
+}
+
+/// The enemy start location for the ground scout: not ours and not the
+/// nearest one, which the overlord is already checking. The nearest of the
+/// rest keeps the walk short.
+fn ground_scout_target(game: Game<'_>) -> Option<TilePosition> {
+    let mine = game
+        .self_player()
+        .expect("the bot plays a match, not a replay")
+        .start_location();
+    let home = Position::new(mine.x * 32 + 16, mine.y * 32 + 16);
+    let mut others: Vec<TilePosition> = game
+        .start_locations()
+        .iter()
+        .copied()
+        .filter(|tile| *tile != mine)
+        .collect();
+    if others.len() < 2 {
+        return None;
+    }
+    others.sort_by_key(|tile| home.distance_squared(Position::new(tile.x * 32 + 16, tile.y * 32 + 16)));
+    Some(others[1])
 }
 
 /// What ends the scout's outbound trip: an enemy unit in sight, or an
@@ -169,11 +223,11 @@ enum Seen<'game> {
     Location(TilePosition),
 }
 
-/// The first enemy start location within the overlord's sight. Our own one
-/// is excluded: the overlord spawns inside its sight range.
-fn start_location_in_sight<'game>(game: Game<'game>, overlord: Unit<'game>) -> Option<TilePosition> {
+/// The first enemy start location within the unit's sight. Our own one is
+/// excluded: the overlord spawns inside its sight range.
+fn start_location_in_sight<'game>(game: Game<'game>, unit: Unit<'game>) -> Option<TilePosition> {
     // `sight_range` is already in pixels.
-    let sight = UnitType::ZERG_OVERLORD.sight_range();
+    let sight = unit.unit_type().sight_range();
     let mine = game
         .self_player()
         .expect("the bot plays a match, not a replay")
@@ -183,8 +237,7 @@ fn start_location_in_sight<'game>(game: Game<'game>, overlord: Unit<'game>) -> O
         .copied()
         .filter(|tile| *tile != mine)
         .find(|tile| {
-            overlord
-                .position()
+            unit.position()
                 .distance_squared(Position::new(tile.x * 32 + 16, tile.y * 32 + 16))
                 <= sight * sight
         })
@@ -199,36 +252,36 @@ async fn move_to<'game, T>(
     unit: Unit<'game>,
     target: Position,
     log: &Logger,
+    label: &'static str,
     mut watch: impl FnMut(Game<'game>) -> Option<T>,
-) -> Result<Option<T>, ScoutError> {
+) -> Result<Option<T>, TravelError> {
     let id = unit.id();
-    unit.move_to(target).map_err(ScoutError::Order)?;
+    unit.move_to(target).map_err(TravelError::Order)?;
     log.line(
         game.frame_count(),
-        &format!("scout: overlord #{id} goes to {},{}", target.x, target.y),
+        &format!("{label}: #{id} goes to {},{}", target.x, target.y),
     );
     until(game, |game| {
         !unit.exists() || is_idle_now(game, unit) || watch(game).is_some()
     })
     .await;
     if !unit.exists() {
-        return Err(ScoutError::Lost(id));
+        return Err(TravelError::Lost(id));
     }
     Ok(watch(game))
 }
 
-/// Why the scout stops: the move order was refused or the overlord died
-/// mid-trip.
-pub enum ScoutError {
+/// Why a trip stops: the move order was refused or the unit died mid-trip.
+pub enum TravelError {
     Order(Error),
     Lost(i32),
 }
 
-impl fmt::Display for ScoutError {
+impl fmt::Display for TravelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ScoutError::Order(error) => write!(f, "move failed: {error}"),
-            ScoutError::Lost(id) => write!(f, "overlord #{id} lost"),
+            TravelError::Order(error) => write!(f, "move failed: {error}"),
+            TravelError::Lost(id) => write!(f, "unit #{id} lost"),
         }
     }
 }
@@ -333,21 +386,32 @@ pub async fn train<'game>(
     .await;
     depot.train(unit_type).map_err(BuildError::Train)?;
     logger.line(game.frame_count(), &format!("{name}: ordered"));
-    // The order lands after the latency frame, the egg follows the order.
+    // The order lands after the latency frame, then comes the egg and the
+    // hatch. Slots are recycled along the morph chain: the drone may sit in
+    // the slot of a larva from the snapshot, so units are told apart by
+    // their ids, which BWAPI never reuses. The newborn is the own unit of
+    // the type with an id unknown when the order was issued.
+    let known = own_units(game).map(|unit| unit.id()).collect::<Vec<_>>();
+    logger.line(
+        game.frame_count(),
+        &format!("{name}: waiting for the hatch, known {}", known.len()),
+    );
     until(game, |game| {
-        own_units(game).any(|unit| unit.unit_type() == UnitType::ZERG_EGG && unit.build_type() == unit_type)
+        let found = own_units(game).any(|unit| !known.contains(&unit.id()) && unit.unit_type() == unit_type);
+        if !found && game.frame_count() % 240 == 0 {
+            logger.line(
+                game.frame_count(),
+                &format!("{name}: waiting, own drones {}", own_drones(game).count()),
+            );
+        }
+        found
     })
     .await;
-    let egg = own_units(game)
-        .find(|unit| unit.unit_type() == UnitType::ZERG_EGG && unit.build_type() == unit_type)
-        .expect("unreachable: the same-frame query just found this egg");
-    // The egg carries no handle for its future unit, so the newborn is
-    // told apart as the own unit unknown when the wait began.
-    let known = own_units(game).collect::<Vec<_>>();
-    until(game, |_| !egg.exists()).await;
-    Ok(own_units(game)
-        .find(|unit| !known.contains(unit))
-        .expect("unreachable: the hatch just produced this unit"))
+    let newborn = own_units(game)
+        .find(|unit| !known.contains(&unit.id()) && unit.unit_type() == unit_type)
+        .expect("unreachable: the hatch just produced this unit");
+    logger.line(game.frame_count(), &format!("{name}: hatched, unit #{}", newborn.id()));
+    Ok(newborn)
 }
 
 /// A drone to build with: completed and not morphing, the one nearest to
@@ -451,11 +515,10 @@ fn sight_point(game: Game<'_>, from: Position) -> Position {
     Position::new(nearest.x + (dx * k) as i32, nearest.y + (dy * k) as i32)
 }
 
-/// The first enemy unit or building in the overlord's sight.
-fn enemy_in_sight<'game>(game: Game<'game>, overlord: Unit<'game>) -> Option<Unit<'game>> {
+/// The first enemy unit or building in the unit's sight.
+fn enemy_in_sight<'game>(game: Game<'game>, unit: Unit<'game>) -> Option<Unit<'game>> {
     let me = game.self_player().expect("the bot plays a match, not a replay");
-    overlord
-        .units_in_radius(UnitType::ZERG_OVERLORD.sight_range())
+    unit.units_in_radius(unit.unit_type().sight_range())
         .find(|unit| unit.exists() && unit.player().is_enemy(me))
 }
 
