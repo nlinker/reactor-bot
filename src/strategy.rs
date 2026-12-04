@@ -11,11 +11,8 @@ const LOCAL_SPEED: i32 = 1;
 use crate::{
     intel::Intel,
     log::Logger,
-    reactor::{Spawner, sleep, until},
-    tasks::{
-        BuildError, attack, log_ids, morph_larva, own_units, recon, scout, send_drones_to_mine, train, wait_for,
-        wait_then_morph,
-    },
+    reactor::{Spawner, until},
+    tasks::{BuildError, attack, lings, recon, scout, send_drones_to_mine, train, wait_for, wait_then_morph},
 };
 
 /// The build order as one line: each step waits for what it needs, the
@@ -46,30 +43,10 @@ pub async fn strategy<'game>(
     // minerals spent.
     let pool = wait_then_morph(game, UnitType::ZERG_SPAWNING_POOL, &logger).await?;
 
-    until(game, |_| pool.is_completed()).await;
-    logger.line(game.frame_count(), "pool: completed");
-    game.set_local_speed(LOCAL_SPEED);
-
-    // The rush: six zerglings out of the three larvae. Each larva is told
-    // explicitly - the hatchery-wide train would route every order to the
-    // same first larva. A refused morph stops the rush, the eggs hatch on
-    // their own either way.
-    for larva in own_units(game)
-        .filter(|unit| unit.unit_type() == UnitType::ZERG_LARVA)
-        .take(3)
-    {
-        if let Err(error) = morph_larva(game, larva, UnitType::ZERG_ZERGLING, &logger).await {
-            logger.line(game.frame_count(), &format!("lings: stopped: {error}"));
-            break;
-        }
-    }
-    // The eggs appear after the latency frame, the census waits them out.
-    sleep(game, 100).await;
-    log_ids(game, &logger, "lings: eggs", UnitType::ZERG_EGG);
-
-    // One more drone: it scouts the corner the lings do not walk through,
-    // then joins the miners. Drones hatch from the hatchery, the pool
-    // cannot train.
+    // One more drone: it is trained while the pool is still building, so
+    // the scout flies long before the enemy rush arrives. Drones hatch
+    // from the hatchery, the pool cannot train. The train waits for a
+    // larva and the minerals on its own.
     let hatchery = wait_for(game, UnitType::ZERG_HATCHERY).await;
     let drone = train(game, hatchery, UnitType::ZERG_DRONE, &logger).await?;
     spawner.spawn_logged(
@@ -78,10 +55,16 @@ pub async fn strategy<'game>(
         "recon",
         recon(game, drone, log.clone(), intel.clone()),
     );
-    log_ids(game, &logger, "lings: alive", UnitType::ZERG_ZERGLING);
 
-    // The lings run at the enemy as soon as it is known, the task drives
-    // the freshly hatched ones too.
+    until(game, |_| pool.is_completed()).await;
+    logger.line(game.frame_count(), "pool: completed");
+    game.set_local_speed(LOCAL_SPEED);
+
+    // The army tasks run from here on: the lings machine turns every
+    // larva into a pair while the supply holds, the attack task sends the
+    // lings at the enemy as soon as it is known. They live beside the
+    // strategy, whatever happens to it later.
+    spawner.spawn(lings(game, logger.clone()));
     spawner.spawn(attack(game, log.clone(), intel.clone()));
 
     Ok(())

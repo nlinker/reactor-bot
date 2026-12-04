@@ -93,9 +93,31 @@ pub async fn morph_larva<'game>(
     Ok(())
 }
 
-/// Logs the ids of the own units of the type as one `{label}: ids` line.
-pub fn log_ids(game: Game<'_>, logger: &Logger, label: &str, unit_type: UnitType) {
-    logger.line(game.frame_count(), &format!("{label}: {}", unit_ids(game, unit_type)));
+/// The ling machine: every larva morphs into a zergling pair while the
+/// supply holds. The larvae are morphed explicitly - the hatchery-wide
+/// `train` routes same-frame orders to the same first larva - and the ids
+/// of the ordered ones are remembered: the morph lands after the latency
+/// frame, the fresh larva query would find the same one again.
+pub async fn lings<'game>(game: Game<'game>, logger: Rc<Logger>) {
+    let mut morphing: Vec<i32> = Vec::new();
+    loop {
+        let Some(larva) = own_units(game)
+            .filter(|unit| unit.unit_type() == UnitType::ZERG_LARVA && !morphing.contains(&unit.id()))
+            .next()
+        else {
+            next_frame().await;
+            continue;
+        };
+        morphing.push(larva.id());
+        if morph_larva(game, larva, UnitType::ZERG_ZERGLING, &logger)
+            .await
+            .is_err()
+        {
+            // The order was refused, the larva gets another chance later.
+            morphing.retain(|&id| id != larva.id());
+            next_frame().await;
+        }
+    }
 }
 
 /// Dumps every own unit as one tab-separated line of the frame: type, id
@@ -112,16 +134,6 @@ pub fn dump_units(game: Game<'_>, logger: &Logger) {
         ));
     }
     logger.raw(&line);
-}
-
-/// The ids of the own units of the type, space separated: a census line
-/// for the log.
-pub fn unit_ids(game: Game<'_>, unit_type: UnitType) -> String {
-    own_units(game)
-        .filter(|unit| unit.unit_type() == unit_type)
-        .map(|unit| unit.id().to_string())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// The overlord scout: toward the nearest enemy start location, turn back
@@ -460,10 +472,17 @@ pub async fn wait_then_morph<'game>(
     Ok(builder)
 }
 
-/// Waits for the minerals and the supply room, then orders the depot to
-/// train one unit of the type. Returns as soon as the order is accepted:
-/// the egg grows on its own, so a stream of orders can occupy every larva
-/// without waiting for the hatches. The order being refused is an error.
+/// Whether an own larva exists: the depot train routes to one, and without
+/// one the order is refused with `Unit_Does_Not_Exist`.
+fn has_larva(game: Game<'_>) -> bool {
+    own_units(game).any(|unit| unit.unit_type() == UnitType::ZERG_LARVA)
+}
+
+/// Waits for the minerals, the supply room and a larva, then orders the
+/// depot to train one unit of the type. Returns as soon as the order is
+/// accepted: the egg grows on its own, so a stream of orders can occupy
+/// every larva without waiting for the hatches. The order being refused is
+/// an error.
 pub async fn train_egg<'game>(
     game: Game<'game>,
     depot: Unit<'game>,
@@ -475,6 +494,7 @@ pub async fn train_egg<'game>(
     until(game, |_| {
         me.minerals() >= unit_type.mineral_price()
             && me.supply_used() + unit_type.supply_required() <= me.supply_total()
+            && has_larva(game)
     })
     .await;
     depot.train(unit_type).map_err(BuildError::Train)?;
