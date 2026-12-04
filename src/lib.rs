@@ -23,6 +23,8 @@ pub struct ReactorBot<'game> {
     own_units: UnitSet<'game>,
     /// Decision-point log, truncated at match start. Shared with the tasks.
     logger: Rc<Logger>,
+    /// Per-frame dump of every own unit: type, id, order.
+    units_log: Rc<Logger>,
     /// What the scouts learned about the enemy. Shared with the tasks.
     intel: Intel,
     /// The async tasks, polled once per frame.
@@ -79,6 +81,7 @@ impl<'game> Bot<'game> for ReactorBot<'game> {
 
         let me = game.self_player().expect("the bot plays a match, not a replay");
         let logger = Rc::new(Logger::open());
+        let units_log = Rc::new(Logger::open_named(&format!("{}-units.log", env!("CARGO_PKG_NAME"))));
         logger.line(
             game.frame_count(),
             &format!("start: build {}, map {}", env!("BUILD_UNIX_TIME"), game.map_name()),
@@ -96,7 +99,7 @@ impl<'game> Bot<'game> for ReactorBot<'game> {
             strategy::strategy(game, logger.clone(), spawner.clone(), intel.clone()),
         );
 
-        ReactorBot { name, own_units: me.units(), logger, intel, reactor }
+        ReactorBot { name, own_units: me.units(), logger, units_log, intel, reactor }
     }
 
     fn on_end(self, cx: Context<'_, 'game>, is_winner: bool) {
@@ -111,6 +114,7 @@ impl<'game> Bot<'game> for ReactorBot<'game> {
 
     fn on_frame(&mut self, cx: Context<'_, 'game>) {
         self.draw_stats(cx);
+        tasks::dump_units(cx.game(), &self.units_log);
         self.reactor.tick();
     }
 }

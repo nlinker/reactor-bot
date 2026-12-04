@@ -98,6 +98,22 @@ pub fn log_ids(game: Game<'_>, logger: &Logger, label: &str, unit_type: UnitType
     logger.line(game.frame_count(), &format!("{label}: {}", unit_ids(game, unit_type)));
 }
 
+/// Dumps every own unit as one tab-separated line of the frame: type, id
+/// and the current order. Cleared at the match start, one line per frame.
+pub fn dump_units(game: Game<'_>, logger: &Logger) {
+    let mut line = format!("{:05}", game.frame_count());
+    for unit in own_units(game) {
+        line.push('\t');
+        line.push_str(&format!(
+            "{} #{} {}",
+            unit.unit_type().name(),
+            unit.id(),
+            unit.order().name()
+        ));
+    }
+    logger.raw(&line);
+}
+
 /// The ids of the own units of the type, space separated: a census line
 /// for the log.
 pub fn unit_ids(game: Game<'_>, unit_type: UnitType) -> String {
