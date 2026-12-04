@@ -71,6 +71,11 @@ pub fn send_drone_to_mine<'game>(game: Game<'game>, drone: Unit<'game>, taken: &
     }
 }
 
+/// Whether an own larva exists.
+pub fn has_larva(game: Game<'_>) -> bool {
+    own_units(game).any(|unit| unit.unit_type() == UnitType::ZERG_LARVA)
+}
+
 /// The overlord scout: toward the nearest enemy start location, turn back
 /// at the first enemy sighted or once a start location enters sight.
 pub async fn scout<'game>(

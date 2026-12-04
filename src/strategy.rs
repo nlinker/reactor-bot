@@ -12,7 +12,7 @@ use crate::{
     intel::Intel,
     log::Logger,
     reactor::{Spawner, until},
-    tasks::{BuildError, recon, scout, send_drones_to_mine, train, wait_for, wait_then_morph},
+    tasks::{BuildError, has_larva, recon, scout, send_drones_to_mine, train, wait_for, wait_then_morph},
 };
 
 /// The build order as one line: each step waits for what it needs, the
@@ -52,6 +52,14 @@ pub async fn strategy<'game>(
     until(game, |_| pool.is_completed()).await;
     logger.line(game.frame_count(), "pool: completed");
     game.set_local_speed(LOCAL_SPEED);
+
+    // Zerglings out of every larva while the supply holds. The `+2` is one
+    // zergling in the BWAPI halves; a full pair from one egg may push the
+    // used supply over the total, the engine allows that for hatching eggs.
+    let me = game.self_player().expect("the bot plays a match, not a replay");
+    while has_larva(game) && me.supply_used() + 2 <= me.supply_total() {
+        train(game, hatchery, UnitType::ZERG_ZERGLING, &logger).await?;
+    }
 
     Ok(())
 }
