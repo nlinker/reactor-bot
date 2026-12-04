@@ -28,39 +28,46 @@ pub async fn heartbeat<'game>(game: Game<'game>, logger: Rc<Logger>) {
     }
 }
 
-/// Sends every current drone to the nearest patch without a drone on it,
-/// by a completed depot. A worker keeps its patch on its own afterwards,
-/// so one order per drone is enough; the drones trained later get no
-/// orders by default. A refused gather is logged, not fatal.
+/// Sends every current drone to a patch: a worker keeps its patch on its
+/// own afterwards, so one order per drone is enough; the drones trained
+/// later get no orders by default.
 pub fn send_drones_to_mine<'game>(game: Game<'game>, logger: &Logger) {
-    let patches = patches_by_depot(game);
     let mut taken: Vec<Unit<'game>> = Vec::new();
     for drone in own_drones(game) {
-        let Some(patch) = patches
-            .iter()
-            .copied()
-            .filter(|patch| !taken.contains(patch))
-            .min_by_key(|patch| drone.distance_to_unit(*patch))
-        else {
-            logger.line(
-                game.frame_count(),
-                &format!("mine: no free patch for drone #{}", drone.id()),
-            );
-            continue;
-        };
-        taken.push(patch);
-        if let Err(error) = drone.gather(patch) {
-            logger.line(
-                game.frame_count(),
-                &format!("mine: drone #{} gather failed: {error}", drone.id()),
-            );
-        } else {
-            let tile = patch.tile_position();
-            logger.line(
-                game.frame_count(),
-                &format!("mine: drone #{} goes to the patch at {},{}", drone.id(), tile.x, tile.y),
-            );
-        }
+        send_drone_to_mine(game, drone, &mut taken, logger);
+    }
+}
+
+/// Sends one drone to the nearest patch by a completed depot that no other
+/// own drone is gathering from. A patch handed out earlier in the same call
+/// counts as taken too, so a fresh distribution spreads over the patches.
+/// A worker keeps its patch from the first gather on, and a refused order
+/// is logged, not fatal.
+pub fn send_drone_to_mine<'game>(game: Game<'game>, drone: Unit<'game>, taken: &mut Vec<Unit<'game>>, logger: &Logger) {
+    let Some(patch) = patches_by_depot(game)
+        .into_iter()
+        .filter(|patch| !taken.contains(patch))
+        .filter(|patch| !own_drones(game).any(|other| other.id() != drone.id() && other.order_target() == Some(*patch)))
+        .min_by_key(|patch| drone.distance_to_unit(*patch))
+    else {
+        logger.line(
+            game.frame_count(),
+            &format!("mine: no free patch for drone #{}", drone.id()),
+        );
+        return;
+    };
+    taken.push(patch);
+    if let Err(error) = drone.gather(patch) {
+        logger.line(
+            game.frame_count(),
+            &format!("mine: drone #{} gather failed: {error}", drone.id()),
+        );
+    } else {
+        let tile = patch.tile_position();
+        logger.line(
+            game.frame_count(),
+            &format!("mine: drone #{} goes to the patch at {},{}", drone.id(), tile.x, tile.y),
+        );
     }
 }
 
@@ -114,7 +121,11 @@ pub async fn recon<'game>(
         return Ok(());
     };
     let target = Position::new(tile.x * 32 + 16, tile.y * 32 + 16);
-    trip_and_report(game, drone, target, home, &log, "recon", intel).await
+    trip_and_report(game, drone, target, home, &log, "recon", intel).await?;
+    // Back from the trip, the drone goes to work: it keeps the patch on
+    // its own from the first gather on.
+    send_drone_to_mine(game, drone, &mut Vec::new(), &log);
+    Ok(())
 }
 
 /// The trip out, the report on what was seen and the trip home: shared by
