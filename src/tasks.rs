@@ -340,6 +340,17 @@ pub async fn train<'game>(
         .expect("unreachable: the same-frame query just found this egg"))
 }
 
+/// Waits for the egg to hatch and returns the unit it produced. The egg
+/// itself carries no handle for its future unit, so the newborn is told
+/// apart as the own unit unknown when the wait began.
+pub async fn hatch<'game>(game: Game<'game>, egg: Unit<'game>) -> Unit<'game> {
+    let known = own_units(game).collect::<Vec<_>>();
+    until(game, |_| !egg.exists()).await;
+    own_units(game)
+        .find(|unit| !known.contains(unit))
+        .expect("unreachable: the hatch just produced this unit")
+}
+
 /// A drone to build with: completed and not morphing, the one nearest to
 /// the start location. Pulled off mining if need be.
 fn pick_builder<'game>(game: Game<'game>) -> Option<Unit<'game>> {
