@@ -71,9 +71,36 @@ pub fn send_drone_to_mine<'game>(game: Game<'game>, drone: Unit<'game>, taken: &
     }
 }
 
-/// Whether an own larva exists.
-pub fn has_larva(game: Game<'_>) -> bool {
-    own_units(game).any(|unit| unit.unit_type() == UnitType::ZERG_LARVA)
+/// Orders one larva to morph into the unit type. The hatchery-wide `train`
+/// routes every order to the same first larva when issued in one frame, so
+/// the rush morphs the larvae explicitly, one by one. The order being
+/// refused is an error.
+pub async fn morph_larva<'game>(
+    game: Game<'game>,
+    larva: Unit<'game>,
+    unit_type: UnitType,
+    logger: &Logger,
+) -> Result<(), BuildError> {
+    let name = unit_type.name();
+    let me = game.self_player().expect("the bot plays a match, not a replay");
+    until(game, |_| {
+        me.minerals() >= unit_type.mineral_price()
+            && me.supply_used() + unit_type.supply_required() <= me.supply_total()
+    })
+    .await;
+    larva.morph(unit_type).map_err(BuildError::Train)?;
+    logger.line(game.frame_count(), &format!("{name}: ordered, larva #{}", larva.id()));
+    Ok(())
+}
+
+/// The ids of the own units of the type, space separated: a census line
+/// for the log.
+pub fn unit_ids(game: Game<'_>, unit_type: UnitType) -> String {
+    own_units(game)
+        .filter(|unit| unit.unit_type() == unit_type)
+        .map(|unit| unit.id().to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The overlord scout: toward the nearest enemy start location, turn back
@@ -358,15 +385,16 @@ pub async fn wait_then_morph<'game>(
     Ok(builder)
 }
 
-/// Waits for the minerals and the supply room, orders the depot to train
-/// one unit of the type and returns the unit once it has hatched from the
-/// egg. The order being refused is an error.
-pub async fn train<'game>(
+/// Waits for the minerals and the supply room, then orders the depot to
+/// train one unit of the type. Returns as soon as the order is accepted:
+/// the egg grows on its own, so a stream of orders can occupy every larva
+/// without waiting for the hatches. The order being refused is an error.
+pub async fn train_egg<'game>(
     game: Game<'game>,
     depot: Unit<'game>,
     unit_type: UnitType,
     logger: &Logger,
-) -> Result<Unit<'game>, BuildError> {
+) -> Result<(), BuildError> {
     let name = unit_type.name();
     let me = game.self_player().expect("the bot plays a match, not a replay");
     until(game, |_| {
@@ -376,10 +404,23 @@ pub async fn train<'game>(
     .await;
     depot.train(unit_type).map_err(BuildError::Train)?;
     logger.line(game.frame_count(), &format!("{name}: ordered"));
+    Ok(())
+}
+
+/// Orders the egg through `train_egg` and waits for the hatch. The morph
+/// keeps the unit's identity: the egg carries the larva's id and the
+/// hatched unit carries the egg's id, so the newborn is found by the egg's
+/// id - not by a handle, not by a set diff.
+pub async fn train<'game>(
+    game: Game<'game>,
+    depot: Unit<'game>,
+    unit_type: UnitType,
+    logger: &Logger,
+) -> Result<Unit<'game>, BuildError> {
+    let name = unit_type.name();
+    train_egg(game, depot, unit_type, logger).await?;
     // The order lands after the latency frame, then the egg follows the
-    // order. The morph keeps the unit's identity: the egg carries the
-    // larva's id and the hatched unit carries the egg's id, so the newborn
-    // is found by the egg's id - not by a handle, not by a set diff.
+    // order.
     until(game, |game| {
         own_units(game).any(|unit| unit.unit_type() == UnitType::ZERG_EGG && unit.build_type() == unit_type)
     })
