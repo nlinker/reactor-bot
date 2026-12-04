@@ -256,6 +256,9 @@ async fn move_to<'game, T>(
     mut watch: impl FnMut(Game<'game>) -> Option<T>,
 ) -> Result<Option<T>, TravelError> {
     let id = unit.id();
+    // A freshly hatched unit spends a few frames in a birth order and
+    // refuses the move, so the order waits for the unit to become mobile.
+    until(game, |_| unit.can_move()).await;
     unit.move_to(target).map_err(TravelError::Order)?;
     log.line(
         game.frame_count(),
@@ -386,30 +389,25 @@ pub async fn train<'game>(
     .await;
     depot.train(unit_type).map_err(BuildError::Train)?;
     logger.line(game.frame_count(), &format!("{name}: ordered"));
-    // The order lands after the latency frame, then comes the egg and the
-    // hatch. Slots are recycled along the morph chain: the drone may sit in
-    // the slot of a larva from the snapshot, so units are told apart by
-    // their ids, which BWAPI never reuses. The newborn is the own unit of
-    // the type with an id unknown when the order was issued.
-    let known = own_units(game).map(|unit| unit.id()).collect::<Vec<_>>();
-    logger.line(
-        game.frame_count(),
-        &format!("{name}: waiting for the hatch, known {}", known.len()),
-    );
+    // The order lands after the latency frame, then the egg follows the
+    // order. The morph keeps the unit's identity: the egg carries the
+    // larva's id and the hatched unit carries the egg's id, so the newborn
+    // is found by the egg's id - not by a handle, not by a set diff.
     until(game, |game| {
-        let found = own_units(game).any(|unit| !known.contains(&unit.id()) && unit.unit_type() == unit_type);
-        if !found && game.frame_count() % 240 == 0 {
-            logger.line(
-                game.frame_count(),
-                &format!("{name}: waiting, own drones {}", own_drones(game).count()),
-            );
-        }
-        found
+        own_units(game).any(|unit| unit.unit_type() == UnitType::ZERG_EGG && unit.build_type() == unit_type)
+    })
+    .await;
+    let egg_id = own_units(game)
+        .find(|unit| unit.unit_type() == UnitType::ZERG_EGG && unit.build_type() == unit_type)
+        .expect("unreachable: the same-frame query just found this egg")
+        .id();
+    until(game, |game| {
+        own_units(game).any(|unit| unit.id() == egg_id && unit.unit_type() == unit_type)
     })
     .await;
     let newborn = own_units(game)
-        .find(|unit| !known.contains(&unit.id()) && unit.unit_type() == unit_type)
-        .expect("unreachable: the hatch just produced this unit");
+        .find(|unit| unit.id() == egg_id && unit.unit_type() == unit_type)
+        .expect("unreachable: the same-frame query just found this unit");
     logger.line(game.frame_count(), &format!("{name}: hatched, unit #{}", newborn.id()));
     Ok(newborn)
 }
