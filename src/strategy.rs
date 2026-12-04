@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use bwapi::{Game, Unit, UnitType};
+use bwapi::{Game, UnitType};
 
 /// Game speed once the pool is up: the build-up runs at the fastest speed,
 /// the match itself is watchable.
@@ -13,7 +13,7 @@ use crate::{
     log::Logger,
     reactor::{Spawner, sleep, until},
     tasks::{
-        BuildError, morph_larva, own_units, recon, scout, send_drones_to_mine, train, unit_ids, wait_for,
+        BuildError, log_ids, morph_larva, own_units, recon, scout, send_drones_to_mine, train, wait_for,
         wait_then_morph,
     },
 };
@@ -52,31 +52,20 @@ pub async fn strategy<'game>(
 
     // The rush: six zerglings out of the three larvae. Each larva is told
     // explicitly - the hatchery-wide train would route every order to the
-    // same first larva. The `+2` is one zergling in the BWAPI halves, the
-    // reserve of one egg; the hatched pairs are allowed to push the used
-    // supply over the total.
-    let me = game.self_player().expect("the bot plays a match, not a replay");
-    let ling = UnitType::ZERG_ZERGLING;
-    let larvae: Vec<Unit<'_>> = own_units(game)
+    // same first larva. A refused morph stops the rush, the eggs hatch on
+    // their own either way.
+    for larva in own_units(game)
         .filter(|unit| unit.unit_type() == UnitType::ZERG_LARVA)
         .take(3)
-        .collect();
-    for larva in larvae {
-        until(game, |_| {
-            me.minerals() >= ling.mineral_price() && me.supply_used() + ling.supply_required() <= me.supply_total()
-        })
-        .await;
-        if let Err(error) = morph_larva(game, larva, ling, &logger).await {
+    {
+        if let Err(error) = morph_larva(game, larva, UnitType::ZERG_ZERGLING, &logger).await {
             logger.line(game.frame_count(), &format!("lings: stopped: {error}"));
             break;
         }
     }
     // The eggs appear after the latency frame, the census waits them out.
     sleep(game, 100).await;
-    logger.line(
-        game.frame_count(),
-        &format!("lings: eggs {}", unit_ids(game, UnitType::ZERG_EGG)),
-    );
+    log_ids(game, &logger, "lings: eggs", UnitType::ZERG_EGG);
 
     // One more drone: it scouts the corner the lings do not walk through,
     // then joins the miners. Drones hatch from the hatchery, the pool
@@ -84,12 +73,7 @@ pub async fn strategy<'game>(
     let hatchery = wait_for(game, UnitType::ZERG_HATCHERY).await;
     let drone = train(game, hatchery, UnitType::ZERG_DRONE, &logger).await?;
     spawner.spawn_logged(game, log.clone(), "recon", recon(game, drone, log.clone(), intel));
-
-    // The census: how many lings actually walk out of the rush.
-    logger.line(
-        game.frame_count(),
-        &format!("lings: alive {}", unit_ids(game, UnitType::ZERG_ZERGLING)),
-    );
+    log_ids(game, &logger, "lings: alive", UnitType::ZERG_ZERGLING);
 
     Ok(())
 }

@@ -93,6 +93,11 @@ pub async fn morph_larva<'game>(
     Ok(())
 }
 
+/// Logs the ids of the own units of the type as one `{label}: ids` line.
+pub fn log_ids(game: Game<'_>, logger: &Logger, label: &str, unit_type: UnitType) {
+    logger.line(game.frame_count(), &format!("{label}: {}", unit_ids(game, unit_type)));
+}
+
 /// The ids of the own units of the type, space separated: a census line
 /// for the log.
 pub fn unit_ids(game: Game<'_>, unit_type: UnitType) -> String {
