@@ -1,27 +1,21 @@
 //! The strategy as async tasks. A task sees the game through `Game` and
 //! owned queries only, see the plan's frame rule.
 
-use std::{cell::RefCell, collections::HashMap, fmt, rc::Rc};
+use std::{fmt, rc::Rc};
 
 use bwapi::{Error, Game, Position, TilePosition, Unit, UnitQuery, UnitType};
 
 use crate::{
     intel::{Enemy, Intel},
     log::Logger,
-    reactor::{Spawner, next_frame, sleep, until},
+    reactor::{sleep, until},
 };
 
 /// Frames between heartbeat lines.
 const HEARTBEAT_FRAMES: i32 = 600;
 
-/// Frames between mining status lines.
-const STATUS_FRAMES: i32 = 600;
-
 /// Maximum distance from an owned resource depot to a mineral patch (pixels).
 const MINERAL_DEPOT_RADIUS: i32 = 10 * 32;
-
-/// Pause before a gather order is tried again after a failure.
-const RETRY_FRAMES: i32 = 300;
 
 /// The pool price.
 const POOL_MINERALS: i32 = 200;
@@ -34,61 +28,38 @@ pub async fn heartbeat<'game>(game: Game<'game>, logger: Rc<Logger>) {
     }
 }
 
-/// Mining: every own drone gets a miner task of its own.
-pub async fn mine<'game>(game: Game<'game>, logger: Rc<Logger>, spawner: Spawner<'game>) {
-    let patches: Rc<RefCell<Patches<'game>>> = Rc::new(RefCell::new(Patches::default()));
-    let mut miners: Vec<Unit<'game>> = Vec::new();
-    let mut next_status = 0;
-    loop {
-        let frame = game.frame_count();
-        let drones: Vec<Unit<'game>> = own_drones(game).collect();
-        let newcomers: Vec<Unit<'game>> = drones.iter().copied().filter(|drone| !miners.contains(drone)).collect();
-        for drone in newcomers {
-            miners.push(drone);
-            spawner.spawn(miner(game, drone, Rc::clone(&patches), logger.clone()));
-        }
-        if frame >= next_status {
-            next_status = frame + STATUS_FRAMES;
-            let free = drones.iter().filter(|drone| is_free(game, **drone)).count();
-            logger.line(frame, &format!("mine: drones {}, free {}", drones.len(), free));
-        }
-        next_frame().await;
-    }
-}
-
-/// One drone: whenever it is free, it takes the nearest free patch by a
-/// completed own depot and mines it. Ends when the drone is no more a drone.
-async fn miner<'game>(game: Game<'game>, drone: Unit<'game>, patches: Rc<RefCell<Patches<'game>>>, logger: Rc<Logger>) {
-    let mut claim: Option<Claim<'game>> = None;
-    while is_drone(drone) {
-        until(game, |game| is_free(game, drone) || !is_drone(drone)).await;
-        if !is_drone(drone) {
-            break;
-        }
-        // Free again: an interruption or a depleted patch. The old patch is up for grabs.
-        if claim.take().is_some() {
+/// Sends every current drone to the nearest patch without a drone on it,
+/// by a completed depot. A worker keeps its patch on its own afterwards,
+/// so one order per drone is enough; the drones trained later get no
+/// orders by default. A refused gather is logged, not fatal.
+pub fn send_drones_to_mine<'game>(game: Game<'game>, logger: &Logger) {
+    let patches = patches_by_depot(game);
+    let mut taken: Vec<Unit<'game>> = Vec::new();
+    for drone in own_drones(game) {
+        let Some(patch) = patches
+            .iter()
+            .copied()
+            .filter(|patch| !taken.contains(patch))
+            .min_by_key(|patch| drone.distance_to_unit(*patch))
+        else {
             logger.line(
                 game.frame_count(),
-                &format!("mine: drone #{} left its patch", drone.id()),
+                &format!("mine: no free patch for drone #{}", drone.id()),
             );
-        }
-        let Some(new_claim) = Patches::claim(&patches, game, drone) else {
-            next_frame().await;
             continue;
         };
-        if let Err(error) = drone.gather(new_claim.patch) {
+        taken.push(patch);
+        if let Err(error) = drone.gather(patch) {
             logger.line(
                 game.frame_count(),
                 &format!("mine: drone #{} gather failed: {error}", drone.id()),
             );
-            sleep(game, RETRY_FRAMES).await;
         } else {
-            let tile = new_claim.patch.tile_position();
+            let tile = patch.tile_position();
             logger.line(
                 game.frame_count(),
                 &format!("mine: drone #{} goes to the patch at {},{}", drone.id(), tile.x, tile.y),
             );
-            claim = Some(new_claim);
         }
     }
 }
@@ -426,48 +397,6 @@ fn pick_builder<'game>(game: Game<'game>) -> Option<Unit<'game>> {
 /// The first own unit of the type, a building under construction included.
 fn own_unit<'game>(game: Game<'game>, unit_type: UnitType) -> Option<Unit<'game>> {
     own_units(game).find(|unit| unit.unit_type() == unit_type)
-}
-
-/// The mineral patches by the completed own depots and the drones on each.
-#[derive(Default)]
-struct Patches<'game> {
-    drones: HashMap<Unit<'game>, usize>,
-}
-
-impl<'game> Patches<'game> {
-    /// The nearest patch to the drone without a drone on it, else the nearest
-    /// one. Counts the drone on it until the claim is dropped.
-    fn claim(patches: &Rc<RefCell<Self>>, game: Game<'game>, drone: Unit<'game>) -> Option<Claim<'game>> {
-        let patches_by_depot = patches_by_depot(game);
-        let nearest = |free: bool| {
-            patches_by_depot
-                .iter()
-                .copied()
-                .filter(|patch| !free || patches.borrow().drones.get(patch).is_none_or(|&n| n == 0))
-                .min_by_key(|&patch| drone.distance_to_unit(patch))
-        };
-        let patch = nearest(true).or_else(|| nearest(false))?;
-        *patches.borrow_mut().drones.entry(patch).or_default() += 1;
-        Some(Claim { patches: Rc::clone(patches), patch })
-    }
-}
-
-/// A drone's claim on a patch: the patch counts as taken until the claim is dropped.
-struct Claim<'game> {
-    patches: Rc<RefCell<Patches<'game>>>,
-    patch: Unit<'game>,
-}
-
-impl Drop for Claim<'_> {
-    fn drop(&mut self) {
-        let mut patches = self.patches.borrow_mut();
-        if let Some(drones) = patches.drones.get_mut(&self.patch) {
-            *drones = drones.saturating_sub(1);
-            if *drones == 0 {
-                patches.drones.remove(&self.patch);
-            }
-        }
-    }
 }
 
 /// Still a drone: one that morphed into a building is no longer a drone.

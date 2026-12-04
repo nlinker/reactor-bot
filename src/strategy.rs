@@ -8,7 +8,7 @@ use crate::{
     intel::Intel,
     log::Logger,
     reactor::{Spawner, until},
-    tasks::{BuildError, mine, recon, scout, train, wait_for, wait_then_morph},
+    tasks::{BuildError, recon, scout, send_drones_to_mine, train, wait_for, wait_then_morph},
 };
 
 /// The build order as one line: each step waits for what it needs, the
@@ -21,7 +21,9 @@ pub async fn strategy<'game>(
     intel: Intel,
 ) -> Result<(), BuildError> {
     let log = logger.clone();
-    spawner.spawn(mine(game, logger.clone(), spawner.clone()));
+    // Every starting drone goes to a patch on its own: the gather cycle
+    // keeps running until the engine or we say otherwise.
+    send_drones_to_mine(game, &logger);
 
     // The overlord scouts the nearest enemy start location and turns back
     // at the first enemy seen.
