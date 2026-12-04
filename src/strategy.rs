@@ -13,7 +13,7 @@ use crate::{
     log::Logger,
     reactor::{Spawner, sleep, until},
     tasks::{
-        BuildError, log_ids, morph_larva, own_units, recon, scout, send_drones_to_mine, train, wait_for,
+        BuildError, attack, log_ids, morph_larva, own_units, recon, scout, send_drones_to_mine, train, wait_for,
         wait_then_morph,
     },
 };
@@ -72,8 +72,17 @@ pub async fn strategy<'game>(
     // cannot train.
     let hatchery = wait_for(game, UnitType::ZERG_HATCHERY).await;
     let drone = train(game, hatchery, UnitType::ZERG_DRONE, &logger).await?;
-    spawner.spawn_logged(game, log.clone(), "recon", recon(game, drone, log.clone(), intel));
+    spawner.spawn_logged(
+        game,
+        log.clone(),
+        "recon",
+        recon(game, drone, log.clone(), intel.clone()),
+    );
     log_ids(game, &logger, "lings: alive", UnitType::ZERG_ZERGLING);
+
+    // The lings run at the enemy as soon as it is known, the task drives
+    // the freshly hatched ones too.
+    spawner.spawn(attack(game, log.clone(), intel.clone()));
 
     Ok(())
 }

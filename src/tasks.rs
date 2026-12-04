@@ -8,7 +8,7 @@ use bwapi::{Error, Game, Position, TilePosition, Unit, UnitQuery, UnitType};
 use crate::{
     intel::{Enemy, Intel},
     log::Logger,
-    reactor::{sleep, until},
+    reactor::{next_frame, sleep, until},
 };
 
 /// Frames between heartbeat lines.
@@ -133,7 +133,7 @@ pub async fn scout<'game>(
     intel: Intel,
 ) -> Result<(), TravelError> {
     let home = overlord.position();
-    let target = sight_point(game, home);
+    let (target, checked) = sight_point(game, home);
     log.line(
         game.frame_count(),
         &format!(
@@ -156,7 +156,7 @@ pub async fn scout<'game>(
         .collect::<Vec<_>>()
         .join(" ");
     log.line(game.frame_count(), &format!("scout: start locations {locations}"));
-    trip_and_report(game, overlord, target, home, &log, "scout", intel).await
+    trip_and_report(game, overlord, target, checked, home, &log, "scout", intel).await
 }
 
 /// The ground scout: walks to the enemy start location the overlord is not
@@ -174,7 +174,7 @@ pub async fn recon<'game>(
         return Ok(());
     };
     let target = Position::new(tile.x * 32 + 16, tile.y * 32 + 16);
-    trip_and_report(game, drone, target, home, &log, "recon", intel).await?;
+    trip_and_report(game, drone, target, tile, home, &log, "recon", intel).await?;
     // Back from the trip, the drone goes to work: it keeps the patch on
     // its own from the first gather on.
     send_drone_to_mine(game, drone, &mut Vec::new(), &log);
@@ -182,11 +182,13 @@ pub async fn recon<'game>(
 }
 
 /// The trip out, the report on what was seen and the trip home: shared by
-/// the flying and the walking scout.
+/// the flying and the walking scout. The trip's target location is marked
+/// checked in the intel either way.
 async fn trip_and_report<'game>(
     game: Game<'game>,
     unit: Unit<'game>,
     target: Position,
+    checked: TilePosition,
     home: Position,
     log: &Logger,
     label: &'static str,
@@ -199,6 +201,7 @@ async fn trip_and_report<'game>(
         )
     })
     .await?;
+    intel.note_checked(checked);
     match seen {
         Some(Seen::Enemy(enemy)) => {
             let sighted = Enemy { location: enemy.tile_position(), race: enemy.player().race() };
@@ -227,6 +230,57 @@ async fn trip_and_report<'game>(
     move_to(game, unit, home, log, label, |_| None::<TilePosition>).await?;
     log.line(game.frame_count(), &format!("{label}: #{} back home", unit.id()));
     Ok(())
+}
+
+/// The army driver: every zergling attack-moves to the enemy. The target
+/// is the scouted location, else the start location deduced from the
+/// unchecked ones, else the map center - and a fresh target re-points
+/// everyone, the lings on their way included. Lings that hatched after the
+/// last re-point join by themselves.
+pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) {
+    let me = game.self_player().expect("the bot plays a match, not a replay");
+    let mine = me.start_location();
+    let center = Position::new(game.map_width() * 16, game.map_height() * 16);
+    let mut sent_to: Option<Position> = None;
+    let mut dispatched: Vec<i32> = Vec::new();
+    loop {
+        let target = match intel.enemy() {
+            Some(enemy) => Position::new(enemy.location.x * 32 + 16, enemy.location.y * 32 + 16),
+            None => match intel.deduced_enemy(mine, &game.start_locations()) {
+                Some(tile) => Position::new(tile.x * 32 + 16, tile.y * 32 + 16),
+                None => center,
+            },
+        };
+        let lings: Vec<Unit<'_>> = own_units(game)
+            .filter(|unit| unit.unit_type() == UnitType::ZERG_ZERGLING)
+            .collect();
+        if sent_to != Some(target) {
+            dispatched.clear();
+            for ling in &lings {
+                let _ = ling.attack_position(target);
+                dispatched.push(ling.id());
+            }
+            logger.line(
+                game.frame_count(),
+                &format!("attack: everyone to {},{}", target.x, target.y),
+            );
+            sent_to = Some(target);
+        } else {
+            let joiners: Vec<&Unit<'_>> = lings
+                .iter()
+                .filter(|ling| is_idle_now(game, **ling) && !dispatched.contains(&ling.id()))
+                .collect();
+            for ling in joiners {
+                let _ = ling.attack_position(target);
+                dispatched.push(ling.id());
+                logger.line(
+                    game.frame_count(),
+                    &format!("attack: #{} joins, to {},{}", ling.id(), target.x, target.y),
+                );
+            }
+        }
+        next_frame().await;
+    }
 }
 
 /// The enemy start location for the ground scout: not ours and not the
@@ -498,7 +552,7 @@ fn is_idle_now(game: Game<'_>, unit: Unit<'_>) -> bool {
 /// range short of the location. Start locations share the map side with
 /// each other, so the line runs along the side instead of cutting through
 /// the middle, and the location is seen from it without flying over it.
-fn sight_point(game: Game<'_>, from: Position) -> Position {
+fn sight_point(game: Game<'_>, from: Position) -> (Position, TilePosition) {
     let me = game.self_player().expect("the bot plays a match, not a replay");
     // `sight_range` is already in pixels.
     let sight = UnitType::ZERG_OVERLORD.sight_range();
@@ -514,10 +568,13 @@ fn sight_point(game: Game<'_>, from: Position) -> Position {
     let dist = dx.hypot(dy);
     // Already seen: the sight point is the location itself.
     if dist <= f64::from(sight) {
-        return nearest;
+        let tile = TilePosition::new(nearest.x / 32, nearest.y / 32);
+        return (nearest, tile);
     }
     let k = f64::from(sight) / dist;
-    Position::new(nearest.x + (dx * k) as i32, nearest.y + (dy * k) as i32)
+    let point = Position::new(nearest.x + (dx * k) as i32, nearest.y + (dy * k) as i32);
+    let tile = TilePosition::new(nearest.x / 32, nearest.y / 32);
+    (point, tile)
 }
 
 /// The first enemy unit or building in the unit's sight.
