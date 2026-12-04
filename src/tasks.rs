@@ -316,13 +316,15 @@ pub async fn wait_then_morph<'game>(
 }
 
 /// Waits for the minerals and the supply room, orders the depot to train
-/// one unit of the type and returns the egg that carries it. The order
-/// being refused is an error.
+/// one unit of the type and returns the unit once it has hatched from the
+/// egg. The order being refused is an error.
 pub async fn train<'game>(
     game: Game<'game>,
     depot: Unit<'game>,
     unit_type: UnitType,
+    logger: &Logger,
 ) -> Result<Unit<'game>, BuildError> {
+    let name = unit_type.name();
     let me = game.self_player().expect("the bot plays a match, not a replay");
     until(game, |_| {
         me.minerals() >= unit_type.mineral_price()
@@ -330,25 +332,22 @@ pub async fn train<'game>(
     })
     .await;
     depot.train(unit_type).map_err(BuildError::Train)?;
+    logger.line(game.frame_count(), &format!("{name}: ordered"));
     // The order lands after the latency frame, the egg follows the order.
     until(game, |game| {
         own_units(game).any(|unit| unit.unit_type() == UnitType::ZERG_EGG && unit.build_type() == unit_type)
     })
     .await;
-    Ok(own_units(game)
+    let egg = own_units(game)
         .find(|unit| unit.unit_type() == UnitType::ZERG_EGG && unit.build_type() == unit_type)
-        .expect("unreachable: the same-frame query just found this egg"))
-}
-
-/// Waits for the egg to hatch and returns the unit it produced. The egg
-/// itself carries no handle for its future unit, so the newborn is told
-/// apart as the own unit unknown when the wait began.
-pub async fn hatch<'game>(game: Game<'game>, egg: Unit<'game>) -> Unit<'game> {
+        .expect("unreachable: the same-frame query just found this egg");
+    // The egg carries no handle for its future unit, so the newborn is
+    // told apart as the own unit unknown when the wait began.
     let known = own_units(game).collect::<Vec<_>>();
     until(game, |_| !egg.exists()).await;
-    own_units(game)
+    Ok(own_units(game)
         .find(|unit| !known.contains(unit))
-        .expect("unreachable: the hatch just produced this unit")
+        .expect("unreachable: the hatch just produced this unit"))
 }
 
 /// A drone to build with: completed and not morphing, the one nearest to

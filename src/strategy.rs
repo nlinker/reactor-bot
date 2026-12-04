@@ -8,7 +8,7 @@ use crate::{
     intel::Intel,
     log::Logger,
     reactor::{Spawner, until},
-    tasks::{BuildError, hatch, mine, scout, train, wait_for, wait_then_morph},
+    tasks::{BuildError, mine, scout, train, wait_for, wait_then_morph},
 };
 
 /// The build order as one line: each step waits for what it needs, the
@@ -35,11 +35,9 @@ pub async fn strategy<'game>(
     // One more drone: it will scout the corner the overlord does not.
     // Drones hatch from the hatchery, the pool cannot train.
     let hatchery = wait_for(game, UnitType::ZERG_HATCHERY).await;
-    let egg = train(game, hatchery, UnitType::ZERG_DRONE).await?;
-    logger.line(game.frame_count(), "drone: ordered");
     // The handle comes with the trip to the corner.
-    hatch(game, egg).await;
-    logger.line(game.frame_count(), "drone: hatched");
+    train(game, hatchery, UnitType::ZERG_DRONE, &logger).await?;
+    logger.line(game.frame_count(), &format!("{}: hatched", UnitType::ZERG_DRONE.name()));
 
     until(game, |_| pool.is_completed()).await;
     logger.line(game.frame_count(), "pool: completed");
