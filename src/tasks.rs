@@ -93,14 +93,31 @@ pub async fn morph_larva<'game>(
     Ok(())
 }
 
-/// The ling machine: every larva morphs into a zergling pair while the
-/// supply holds. The larvae are morphed explicitly - the hatchery-wide
-/// `train` routes same-frame orders to the same first larva - and the ids
-/// of the ordered ones are remembered: the morph lands after the latency
-/// frame, the fresh larva query would find the same one again.
+/// The ling machine: the point is the lings, every larva morphs into a
+/// pair while the supply holds. When the supply is capped and the minerals
+/// pile up, one larva becomes an overlord instead - it makes room, and the
+/// lings continue after it. One overlord in flight at a time. The larvae
+/// are morphed explicitly - the hatchery-wide `train` routes same-frame
+/// orders to the same first larva - and the ids of the ordered ones are
+/// remembered: the morph lands after the latency frame, the fresh larva
+/// query would find the same one again.
 pub async fn lings<'game>(game: Game<'game>, logger: Rc<Logger>) {
+    let me = game.self_player().expect("the bot plays a match, not a replay");
     let mut morphing: Vec<i32> = Vec::new();
     loop {
+        let capped = me.supply_used() + 2 > me.supply_total();
+        let overlord_pending = own_units(game)
+            .any(|unit| unit.unit_type() == UnitType::ZERG_EGG && unit.build_type() == UnitType::ZERG_OVERLORD);
+        let unit_type = if !capped {
+            UnitType::ZERG_ZERGLING
+        } else if overlord_pending || me.minerals() < UnitType::ZERG_OVERLORD.mineral_price() {
+            // The overlord egg is in flight, or the minerals are still on
+            // their way - wait for one of them.
+            next_frame().await;
+            continue;
+        } else {
+            UnitType::ZERG_OVERLORD
+        };
         let Some(larva) = own_units(game)
             .filter(|unit| unit.unit_type() == UnitType::ZERG_LARVA && !morphing.contains(&unit.id()))
             .next()
@@ -109,10 +126,7 @@ pub async fn lings<'game>(game: Game<'game>, logger: Rc<Logger>) {
             continue;
         };
         morphing.push(larva.id());
-        if morph_larva(game, larva, UnitType::ZERG_ZERGLING, &logger)
-            .await
-            .is_err()
-        {
+        if morph_larva(game, larva, unit_type, &logger).await.is_err() {
             // The order was refused, the larva gets another chance later.
             morphing.retain(|&id| id != larva.id());
             next_frame().await;
