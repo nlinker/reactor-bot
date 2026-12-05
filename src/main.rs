@@ -9,7 +9,8 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const DEFAULT_SCBW: &str = r"D:\scai\scbw";
+/// The scbw tree inside the repo, relative to the crate root.
+const DEFAULT_SCBW: &str = "./bw_stuff/scbw";
 
 /// The cdylib artifact name: the package name with `-` as `_`.
 fn bot_dll() -> String {
@@ -89,7 +90,7 @@ fn scbw_dir() -> Result<PathBuf, String> {
     {
         return Ok(PathBuf::from(dir));
     }
-    let dir = PathBuf::from(DEFAULT_SCBW);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(DEFAULT_SCBW);
     if !dir.is_dir() {
         return Err(format!(
             "scbw directory not found: {} (use --scbw or SCBW_DIR)",

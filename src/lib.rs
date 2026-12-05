@@ -13,8 +13,8 @@ use log::Logger;
 use reactor::Reactor;
 use tasks::heartbeat;
 
-/// Game speed from the first frame on: fastest, the strategy slows it to
-/// `LOCAL_SPEED` once the pool is up.
+/// Game speed from the first frame on: fastest, the fight slows it down
+/// once the lings draw first blood.
 const LOCAL_SPEED_START: i32 = 0;
 
 /// The bot of one match: the tasks and what they share.

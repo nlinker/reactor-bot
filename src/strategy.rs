@@ -4,10 +4,6 @@ use std::rc::Rc;
 
 use bwapi::{Game, UnitType};
 
-/// Game speed once the pool is up: the build-up runs at the fastest speed,
-/// the match itself is watchable.
-const LOCAL_SPEED: i32 = 1;
-
 use crate::{
     intel::Intel,
     log::Logger,
@@ -63,7 +59,6 @@ pub async fn strategy<'game>(
 
     until(game, |_| pool.is_completed()).await;
     logger.line(game.frame_count(), "pool: completed");
-    game.set_local_speed(LOCAL_SPEED);
 
     // The army tasks run from here on: the lings machine turns every
     // larva into a pair while the supply holds, the attack task sends the
