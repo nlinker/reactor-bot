@@ -31,18 +31,6 @@ const ENGAGE_REACH: i32 = 10 * 32;
 /// the only one worth ambushing (pixels).
 const AMBUSH_REACH: i32 = 20 * 32;
 
-/// One stride of the decoy's run or the pack's rally pull (pixels).
-const STRIDE: i32 = 8 * 32;
-
-/// The decoy stays inside this band around the fighters: too far and
-/// they give up the chase (pixels).
-const DECOY_NEAR: i32 = 4 * 32;
-const DECOY_FAR: i32 = 12 * 32;
-
-/// A fighter this close to a shield battery heals faster than it dies -
-/// no duel there (pixels).
-const BATTERY_REACH: i32 = 8 * 32;
-
 /// The pack keeps a sweep scout once it has this many lings and no
 /// fighter to fight.
 const SCOUT_PACK: usize = 6;
@@ -374,7 +362,6 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
         let next = tactic(game, &fighting, &sight, focus, target);
         focus = match &next {
             Tactic::Bite(enemy) => Some(enemy.id()),
-            Tactic::Split { worker, .. } => Some(worker.id()),
             _ => None,
         };
         let label = tactic_label(&next);
@@ -409,40 +396,6 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
                     } else {
                         slow_at_first_blood(game, &mut slowed, &logger);
                         let _ = ling.attack_unit(enemy);
-                    }
-                }
-            }
-            Tactic::Split { decoy, worker } => {
-                for ling in &lings {
-                    if Some(ling.id()) == scout {
-                        continue;
-                    }
-                    if ling.id() == decoy.id() {
-                        // The decoy runs from the fighters but stays in
-                        // their face, so they keep chasing it and not the
-                        // pack.
-                        if can_command(game, *ling)
-                            && let Some(fighter) = nearest_to(&sight.fighters, decoy.position())
-                        {
-                            let dist = decoy.distance_to_unit(fighter);
-                            let kite = if dist > DECOY_FAR {
-                                // They gave up: come back into their face.
-                                Some(stride(decoy.position(), fighter.position(), STRIDE))
-                            } else if dist < DECOY_NEAR {
-                                // They closed in: run.
-                                Some(stride(fighter.position(), decoy.position(), dist + STRIDE))
-                            } else {
-                                // In the band: let the run play out.
-                                None
-                            };
-                            if let Some(kite) = kite {
-                                let _ = ling.move_to(kite);
-                            }
-                        }
-                    } else if ling.order_target() != Some(worker) && can_command(game, *ling) {
-                        dispatched.retain(|&id| id != ling.id());
-                        slow_at_first_blood(game, &mut slowed, &logger);
-                        let _ = ling.attack_unit(worker);
                     }
                 }
             }
@@ -538,9 +491,6 @@ fn sweep_waypoint(base: Position, index: usize) -> Position {
 enum Tactic<'game> {
     /// The whole pack focus-fires this enemy.
     Bite(Unit<'game>),
-    /// Two fighters or more: the most beaten ling drags them around as a
-    /// decoy, the rest raid this worker.
-    Split { decoy: Unit<'game>, worker: Unit<'game> },
     /// Outnumbered: group up at the rally and wait for the pairs.
     Group,
     /// No bite in sight: wait at the mineral line for the workers.
@@ -552,14 +502,13 @@ enum Tactic<'game> {
 /// The pattern the pack runs on: a fighter within the engage reach of
 /// any ling decides the fight, and while the pack is many it kills the
 /// fighters first - a zealot worth about two lings, a chewed building
-/// waits. Only when the pack cannot win the fight does it split: the
-/// most beaten ling drags the fighters around, the rest raid. No fighter
-/// near: every gateway in sight dies before anything else - it falls
-/// fast and stops the zealots - then the workers, then the rest of the
-/// buildings, no standing around: a fleeing worker returns into sight on
-/// its own, a chewed building never runs. The pack stays on the enemy it
-/// is already biting until that one dies: switching mid-fight splits
-/// the bites.
+/// waits. When the pack cannot win the fight it groups up at the rally
+/// and waits for the pairs. No fighter near: every gateway in sight dies
+/// before anything else - it falls fast and stops the zealots - then the
+/// workers, then the rest of the buildings, no standing around: a
+/// fleeing worker returns into sight on its own, a chewed building never
+/// runs. The pack stays on the enemy it is already biting until that one
+/// dies: switching mid-fight splits the bites.
 fn tactic<'game>(
     game: Game<'game>,
     lings: &[Unit<'game>],
@@ -583,29 +532,8 @@ fn tactic<'game>(
         if lings.len() >= GROUP_ODDS * near || production_done(game) {
             return Tactic::Bite(fighter);
         }
-        // Too few to win the fight: two fighters or more, or one parked
-        // at a shield battery - the most beaten ling drags them around,
-        // the rest raid.
-        let at_battery = sight.buildings.iter().any(|building| {
-            building.unit_type() == UnitType::PROTOSS_SHIELD_BATTERY
-                && building.distance_to_unit(fighter) <= BATTERY_REACH
-        });
-        if near >= 2 || at_battery {
-            let worker = sight
-                .workers
-                .iter()
-                .copied()
-                .find(|worker| Some(worker.id()) == focus)
-                .or_else(|| nearest_to(&sight.workers, sight.center));
-            if let Some(worker) = worker {
-                let decoy = lings
-                    .iter()
-                    .copied()
-                    .min_by_key(|ling| ling.hit_points())
-                    .expect("unreachable: the pack is not empty");
-                return Tactic::Split { decoy, worker };
-            }
-        }
+        // Too few to win the fight: group up at the rally and wait for
+        // the pairs.
         return Tactic::Group;
     }
     // The hypothesis of the match: with the zealots dead, the gateway
@@ -699,13 +627,6 @@ fn nearest_to<'game>(units: &[Unit<'game>], from: Position) -> Option<Unit<'game
 fn tactic_label(tactic: &Tactic<'_>) -> String {
     match tactic {
         Tactic::Bite(enemy) => format!("bite {} #{}", enemy.unit_type().name(), enemy.id()),
-        Tactic::Split { decoy, worker } => {
-            format!(
-                "split: decoy #{} drags the fighters, raid worker #{}",
-                decoy.id(),
-                worker.id()
-            )
-        }
         Tactic::Group => String::from("group up at the rally"),
         Tactic::Ambush(patch) => {
             let tile = patch.tile_position();
