@@ -432,10 +432,11 @@ enum Tactic<'game> {
 /// waits. When the pack cannot win the fight it groups up at the rally
 /// and waits for the pairs. No fighter near: every gateway in sight dies
 /// before anything else - it falls fast and stops the zealots - then the
-/// workers, then the rest of the buildings, no standing around: a
-/// fleeing worker returns into sight on its own, a chewed building never
-/// runs. The pack stays on the enemy it is already biting until that one
-/// dies: switching mid-fight splits the bites.
+/// workers, then the base itself: the resource depot, the pylons, the
+/// rest. No standing around: a fleeing worker returns into sight on its
+/// own, a chewed building never runs. The pack stays on the enemy it is
+/// already biting until that one dies: switching mid-fight splits the
+/// bites.
 fn tactic<'game>(
     game: Game<'game>,
     lings: &[Unit<'game>],
@@ -482,6 +483,27 @@ fn tactic<'game>(
         .or_else(|| nearest_to(&sight.workers, sight.center))
     {
         return Tactic::Bite(worker);
+    }
+    // With the gateways and the workers gone, the base itself: the
+    // resource depot first - it trains the workers - then the pylons -
+    // they hold the rest up - then whatever is left.
+    let depots: Vec<Unit<'game>> = sight
+        .buildings
+        .iter()
+        .copied()
+        .filter(|building| building.unit_type().is_resource_depot())
+        .collect();
+    if let Some(depot) = nearest_to(&depots, sight.center) {
+        return Tactic::Bite(depot);
+    }
+    let pylons: Vec<Unit<'game>> = sight
+        .buildings
+        .iter()
+        .copied()
+        .filter(|building| building.unit_type() == UnitType::PROTOSS_PYLON)
+        .collect();
+    if let Some(pylon) = nearest_to(&pylons, sight.center) {
+        return Tactic::Bite(pylon);
     }
     if let Some(building) = nearest_to(&sight.buildings, sight.center) {
         return Tactic::Bite(building);
