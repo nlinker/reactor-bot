@@ -27,6 +27,10 @@ const RALLY_TIGHT: i32 = 3 * 32;
 /// How close a fighter must come to the pack to decide the fight (pixels).
 const ENGAGE_REACH: i32 = 10 * 32;
 
+/// A mineral patch this close to the army target is the enemy's line -
+/// the only one worth ambushing (pixels).
+const AMBUSH_REACH: i32 = 20 * 32;
+
 /// A zealot is worth about two lings: the pack bites when it outnumbers
 /// the nearby fighters this many times over.
 const GROUP_ODDS: usize = 2;
@@ -307,6 +311,7 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
     let mut last_probes = 0;
     let mut probes_ever_seen = false;
     let mut last_tactic = String::new();
+    let mut focus: Option<i32> = None;
     loop {
         let target = match intel.enemy() {
             Some(enemy) => Position::new(enemy.location.x * 32 + 16, enemy.location.y * 32 + 16),
@@ -346,7 +351,11 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
         } else {
             !probes_ever_seen || game.frame_count() - last_probes <= PROBE_PATIENCE
         };
-        let next = tactic(game, &lings, &sight, hunt_probes);
+        let next = tactic(game, &lings, &sight, hunt_probes, focus, target);
+        focus = match &next {
+            Tactic::Bite(enemy) => Some(enemy.id()),
+            _ => None,
+        };
         let label = tactic_label(&next);
         if label != last_tactic {
             logger.line(
@@ -414,28 +423,55 @@ enum Tactic<'game> {
 /// The pattern the pack runs on: a fighter within the engage reach of
 /// the pack decides the fight, and the pack bites only in force - a
 /// zealot is worth about two lings. No fighter near: the workers, then -
-/// once the raid is over - the buildings. Nothing to bite: the mineral
-/// line while the workers may still live, else the march.
-fn tactic<'game>(game: Game<'game>, lings: &[Unit<'game>], sight: &Sight<'game>, hunt_probes: bool) -> Tactic<'game> {
+/// once the raid is over - the buildings. Nothing to bite: the enemy's
+/// mineral line while the workers may still live, else the march. The
+/// pack stays on the enemy it is already biting until that one dies:
+/// switching mid-fight splits the bites.
+fn tactic<'game>(
+    game: Game<'game>,
+    lings: &[Unit<'game>],
+    sight: &Sight<'game>,
+    hunt_probes: bool,
+    focus: Option<i32>,
+    target: Position,
+) -> Tactic<'game> {
     let near = sight
         .fighters
         .iter()
         .filter(|fighter| fighter.distance_to_position(sight.center) <= ENGAGE_REACH)
         .count();
     if near > 0 {
-        let fighter = nearest_to(&sight.fighters, sight.center).expect("unreachable: near counts one");
+        let fighter = sight
+            .fighters
+            .iter()
+            .copied()
+            .find(|fighter| Some(fighter.id()) == focus && fighter.distance_to_position(sight.center) <= ENGAGE_REACH)
+            .or_else(|| nearest_to(&sight.fighters, sight.center))
+            .expect("unreachable: near counts one");
         if lings.len() >= GROUP_ODDS * near || production_done(game) {
             return Tactic::Bite(fighter);
         }
         return Tactic::Group;
     }
-    if let Some(worker) = nearest_to(&sight.workers, sight.center) {
+    if let Some(worker) = sight
+        .workers
+        .iter()
+        .copied()
+        .find(|worker| Some(worker.id()) == focus)
+        .or_else(|| nearest_to(&sight.workers, sight.center))
+    {
         return Tactic::Bite(worker);
     }
     if !hunt_probes && let Some(building) = nearest_to(&sight.buildings, sight.center) {
         return Tactic::Bite(building);
     }
-    if let Some(patch) = nearest_to(&sight.patches, sight.center) {
+    let ambushes: Vec<Unit<'game>> = sight
+        .patches
+        .iter()
+        .copied()
+        .filter(|patch| patch.distance_to_position(target) <= AMBUSH_REACH)
+        .collect();
+    if let Some(patch) = nearest_to(&ambushes, sight.center) {
         return Tactic::Ambush(patch);
     }
     Tactic::March
