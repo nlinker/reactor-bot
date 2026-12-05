@@ -555,13 +555,21 @@ fn tactic<'game>(
     }
     // The hypothesis of the match: with the zealots dead, the gateway
     // goes next - no gateway, no new zealots, and the workers can wait.
+    // The pack stays on one gateway until it dies: the pack spreads
+    // around a base, and a centroid-picked nearest would flip between
+    // two gateways forever.
     let gateways: Vec<Unit<'game>> = sight
         .buildings
         .iter()
         .copied()
         .filter(|building| building.unit_type() == UnitType::PROTOSS_GATEWAY)
         .collect();
-    if let Some(gateway) = nearest_to(&gateways, sight.center) {
+    let gateway = gateways
+        .iter()
+        .copied()
+        .find(|gateway| Some(gateway.id()) == focus)
+        .or_else(|| nearest_to(&gateways, sight.center));
+    if let Some(gateway) = gateway {
         return Tactic::Bite(gateway);
     }
     if let Some(worker) = sight
@@ -575,14 +583,21 @@ fn tactic<'game>(
     }
     // With the gateways and the workers gone, the base itself: the
     // resource depot first - it trains the workers - then the pylons -
-    // they hold the rest up - then whatever is left.
+    // they hold the rest up - then whatever is left. The focus applies
+    // here too: one building at a time dies, none flip-flops.
+    let sticky = |list: &[Unit<'game>]| {
+        list.iter()
+            .copied()
+            .find(|unit| Some(unit.id()) == focus)
+            .or_else(|| nearest_to(list, sight.center))
+    };
     let depots: Vec<Unit<'game>> = sight
         .buildings
         .iter()
         .copied()
         .filter(|building| building.unit_type().is_resource_depot())
         .collect();
-    if let Some(depot) = nearest_to(&depots, sight.center) {
+    if let Some(depot) = sticky(&depots) {
         return Tactic::Bite(depot);
     }
     let pylons: Vec<Unit<'game>> = sight
@@ -591,10 +606,10 @@ fn tactic<'game>(
         .copied()
         .filter(|building| building.unit_type() == UnitType::PROTOSS_PYLON)
         .collect();
-    if let Some(pylon) = nearest_to(&pylons, sight.center) {
+    if let Some(pylon) = sticky(&pylons) {
         return Tactic::Bite(pylon);
     }
-    if let Some(building) = nearest_to(&sight.buildings, sight.center) {
+    if let Some(building) = sticky(&sight.buildings) {
         return Tactic::Bite(building);
     }
     // Nothing to bite anywhere: if the pack is at the base, it sweeps
