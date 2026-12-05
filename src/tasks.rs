@@ -265,7 +265,9 @@ async fn trip_and_report<'game>(
 /// is the scouted location, else the start location deduced from the
 /// unchecked ones, else the map center - and a fresh target re-points
 /// everyone, the lings on their way included. Lings that hatched after the
-/// last re-point join by themselves.
+/// last re-point join by themselves. Beside the march, the micro: a ling
+/// with an enemy in sight bites it on purpose, the workers first, and a
+/// ling done with its local fight falls back onto the army target.
 pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) {
     let me = game.self_player().expect("the bot plays a match, not a replay");
     let mine = me.start_location();
@@ -294,22 +296,66 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
                 &format!("attack: everyone to {},{}", target.x, target.y),
             );
             sent_to = Some(target);
-        } else {
-            let joiners: Vec<&Unit<'_>> = lings
-                .iter()
-                .filter(|ling| is_idle_now(game, **ling) && !dispatched.contains(&ling.id()))
-                .collect();
-            for ling in joiners {
-                let _ = ling.attack_position(target);
-                dispatched.push(ling.id());
-                logger.line(
-                    game.frame_count(),
-                    &format!("attack: #{} joins, to {},{}", ling.id(), target.x, target.y),
-                );
+        }
+        for ling in &lings {
+            match pick_target(game, *ling) {
+                Some(enemy) => {
+                    // The march order is dropped, so the ling falls back
+                    // onto the army target once its fight is over.
+                    dispatched.retain(|&id| id != ling.id());
+                    if ling.order_target() != Some(enemy) {
+                        let _ = ling.attack_unit(enemy);
+                        logger.line(
+                            game.frame_count(),
+                            &format!(
+                                "attack: #{} bites {} #{}",
+                                ling.id(),
+                                enemy.unit_type().name(),
+                                enemy.id()
+                            ),
+                        );
+                    }
+                }
+                None => {
+                    if is_idle_now(game, *ling) && !dispatched.contains(&ling.id()) {
+                        let _ = ling.attack_position(target);
+                        dispatched.push(ling.id());
+                        logger.line(
+                            game.frame_count(),
+                            &format!("attack: #{} joins, to {},{}", ling.id(), target.x, target.y),
+                        );
+                    }
+                }
             }
         }
         next_frame().await;
     }
+}
+
+/// The enemy worth this ling's next bite: the one it is already biting if
+/// that is a worker (no re-picking churn mid-chase), else the nearest
+/// worker in sight, else the nearest enemy. Workers die first: a rush that
+/// trades lings for workers wins on economy.
+fn pick_target<'game>(game: Game<'game>, ling: Unit<'game>) -> Option<Unit<'game>> {
+    let me = game.self_player().expect("the bot plays a match, not a replay");
+    if let Some(current) = ling
+        .order_target()
+        .filter(|current| current.exists() && current.player().is_enemy(me) && current.unit_type().is_worker())
+    {
+        return Some(current);
+    }
+    let enemies: Vec<Unit<'game>> = ling
+        .units_in_radius(ling.unit_type().sight_range())
+        .filter(|unit| unit.exists() && unit.player().is_enemy(me))
+        .collect();
+    let nearest = |workers: bool| {
+        enemies
+            .iter()
+            .copied()
+            .filter(|unit| unit.unit_type().is_worker() == workers)
+            .min_by_key(|unit| ling.distance_to_unit(*unit))
+    };
+    nearest(true).or_else(|| nearest(false))
 }
 
 /// The enemy start location for the ground scout: not ours and not the
