@@ -18,3 +18,4 @@ rustc-ice-*.txt
 
 .idea/
 tmp/
+/bw_stuff/scbw/

@@ -88,7 +88,12 @@ impl<'game> Bot<'game> for ReactorBot<'game> {
         let units_log = Rc::new(Logger::open_named(&format!("{}-units.log", env!("CARGO_PKG_NAME"))));
         logger.line(
             game.frame_count(),
-            &format!("start: build {}, map {}", env!("BUILD_UNIX_TIME"), game.map_name()),
+            &format!(
+                "start: build {}, map {}, seed {}",
+                env!("BUILD_UNIX_TIME"),
+                game.map_name(),
+                game.random_seed()
+            ),
         );
 
         let reactor = Reactor::new();
