@@ -31,17 +31,6 @@ const ENGAGE_REACH: i32 = 10 * 32;
 /// the only one worth ambushing (pixels).
 const AMBUSH_REACH: i32 = 20 * 32;
 
-/// The pack keeps a sweep scout once it has this many lings and no
-/// fighter to fight.
-const SCOUT_PACK: usize = 6;
-
-/// The sweep scout walks a ring of this radius around the enemy base,
-/// this many stops to a full circle. A stop it cannot reach (water, a
-/// cliff) gives way after this many frames.
-const SWEEP_RADIUS: i32 = 14 * 32;
-const SWEEP_POINTS: usize = 8;
-const SWEEP_TIMEOUT: i32 = 240;
-
 /// The ring the pack closes on around a fighter (pixels). A zealot
 /// inside it finds no gap to run for the shield battery through.
 const SURROUND_RADIUS: i32 = 48;
@@ -325,9 +314,6 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
     let mut slowed = false;
     let mut last_tactic = String::new();
     let mut focus: Option<i32> = None;
-    let mut scout: Option<i32> = None;
-    let mut sweep = 0usize;
-    let mut sweep_since = 0;
     loop {
         let target = match intel.enemy() {
             Some(enemy) => Position::new(enemy.location.x * 32 + 16, enemy.location.y * 32 + 16),
@@ -355,11 +341,9 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
             );
             sent_to = Some(target);
         }
-        // What the pack sees decides the frame. The scout fights nothing:
-        // the odds are counted over the lings that actually bite.
+        // What the pack sees decides the frame.
         let sight = pack_sight(game, &lings);
-        let fighting: Vec<Unit<'_>> = lings.iter().copied().filter(|ling| Some(ling.id()) != scout).collect();
-        let next = tactic(game, &fighting, &sight, focus, target);
+        let next = tactic(game, &lings, &sight, focus, target);
         focus = match &next {
             Tactic::Bite(enemy) => Some(enemy.id()),
             _ => None,
@@ -375,9 +359,6 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
         match next {
             Tactic::Bite(enemy) => {
                 for ling in &lings {
-                    if Some(ling.id()) == scout {
-                        continue;
-                    }
                     dispatched.retain(|&id| id != ling.id());
                     if ling.order_target() == Some(enemy) || !can_command(game, *ling) {
                         continue;
@@ -402,9 +383,6 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
             Tactic::Group => {
                 let rally = stride(target, home, RALLY_STANDOFF);
                 for ling in &lings {
-                    if Some(ling.id()) == scout {
-                        continue;
-                    }
                     dispatched.retain(|&id| id != ling.id());
                     if can_command(game, *ling) {
                         let _ = ling.move_to(rally);
@@ -413,9 +391,6 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
             }
             Tactic::Ambush(patch) => {
                 for ling in &lings {
-                    if Some(ling.id()) == scout {
-                        continue;
-                    }
                     dispatched.retain(|&id| id != ling.id());
                     if can_command(game, *ling) && ling.distance_to_position(patch.position()) > RALLY_TIGHT {
                         let _ = ling.move_to(patch.position());
@@ -424,9 +399,6 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
             }
             Tactic::March => {
                 for ling in &lings {
-                    if Some(ling.id()) == scout {
-                        continue;
-                    }
                     if can_command(game, *ling) && is_idle_now(game, *ling) && !dispatched.contains(&ling.id()) {
                         let _ = ling.attack_position(target);
                         dispatched.push(ling.id());
@@ -438,53 +410,8 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
                 }
             }
         }
-        // The sweep runs come fight or calm: one ling away from the pack
-        // costs little, the fog hides the rest of the base, and the
-        // scout's sight joins the census - whatever it finds becomes the
-        // pack's next bite.
-        if scout.is_some_and(|id| !lings.iter().any(|ling| ling.id() == id)) {
-            scout = None;
-        }
-        if lings.len() >= SCOUT_PACK {
-            if scout.is_none() {
-                let fittest = lings
-                    .iter()
-                    .copied()
-                    .max_by_key(|ling| ling.hit_points())
-                    .expect("unreachable: the pack is not empty");
-                scout = Some(fittest.id());
-                logger.line(
-                    game.frame_count(),
-                    &format!("attack: #{} sweeps for the rest of the base", fittest.id()),
-                );
-            }
-        } else {
-            scout = None;
-        }
-        if let Some(id) = scout
-            && let Some(ling) = lings.iter().find(|ling| ling.id() == id)
-            && can_command(game, *ling)
-        {
-            // A stop is done when reached, or given up on when nothing
-            // comes of it: some ring points sit on water or a cliff.
-            let waypoint = sweep_waypoint(target, sweep);
-            if ling.distance_to_position(waypoint) <= RALLY_TIGHT || game.frame_count() - sweep_since > SWEEP_TIMEOUT {
-                sweep = (sweep + 1) % SWEEP_POINTS;
-                sweep_since = game.frame_count();
-            }
-            let _ = ling.move_to(sweep_waypoint(target, sweep));
-        }
         next_frame().await;
     }
-}
-
-/// One stop of the sweep ring around the enemy base.
-fn sweep_waypoint(base: Position, index: usize) -> Position {
-    let angle = (index as f64) * std::f64::consts::TAU / SWEEP_POINTS as f64;
-    Position::new(
-        base.x + (angle.cos() * f64::from(SWEEP_RADIUS)) as i32,
-        base.y + (angle.sin() * f64::from(SWEEP_RADIUS)) as i32,
-    )
 }
 
 /// The pack's one decision for the frame, every ling follows it.
