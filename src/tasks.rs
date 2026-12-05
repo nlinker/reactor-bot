@@ -43,6 +43,15 @@ const DECOY_FAR: i32 = 12 * 32;
 /// no duel there (pixels).
 const BATTERY_REACH: i32 = 8 * 32;
 
+/// The pack keeps a sweep scout once it has this many lings and no
+/// fighter to fight.
+const SCOUT_PACK: usize = 6;
+
+/// The sweep scout walks a ring of this radius around the enemy base,
+/// this many stops to a full circle.
+const SWEEP_RADIUS: i32 = 14 * 32;
+const SWEEP_POINTS: usize = 8;
+
 /// A zealot is worth about two lings: the pack bites when it outnumbers
 /// the nearby fighters this many times over.
 const GROUP_ODDS: usize = 2;
@@ -324,6 +333,8 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
     let mut probes_ever_seen = false;
     let mut last_tactic = String::new();
     let mut focus: Option<i32> = None;
+    let mut scout: Option<i32> = None;
+    let mut sweep = 0usize;
     loop {
         let target = match intel.enemy() {
             Some(enemy) => Position::new(enemy.location.x * 32 + 16, enemy.location.y * 32 + 16),
@@ -380,6 +391,9 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
         match next {
             Tactic::Bite(enemy) => {
                 for ling in &lings {
+                    if Some(ling.id()) == scout {
+                        continue;
+                    }
                     dispatched.retain(|&id| id != ling.id());
                     if ling.order_target() != Some(enemy) && can_command(game, *ling) {
                         slow_at_first_blood(game, &mut slowed, &logger);
@@ -389,6 +403,9 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
             }
             Tactic::Split { decoy, worker } => {
                 for ling in &lings {
+                    if Some(ling.id()) == scout {
+                        continue;
+                    }
                     if ling.id() == decoy.id() {
                         // The decoy runs from the fighters but stays in
                         // their face, so they keep chasing it and not the
@@ -421,6 +438,9 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
             Tactic::Group => {
                 let rally = stride(target, home, RALLY_STANDOFF);
                 for ling in &lings {
+                    if Some(ling.id()) == scout {
+                        continue;
+                    }
                     dispatched.retain(|&id| id != ling.id());
                     if can_command(game, *ling) {
                         let _ = ling.move_to(rally);
@@ -429,6 +449,9 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
             }
             Tactic::Ambush(patch) => {
                 for ling in &lings {
+                    if Some(ling.id()) == scout {
+                        continue;
+                    }
                     dispatched.retain(|&id| id != ling.id());
                     if can_command(game, *ling) && ling.distance_to_position(patch.position()) > RALLY_TIGHT {
                         let _ = ling.move_to(patch.position());
@@ -437,6 +460,9 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
             }
             Tactic::March => {
                 for ling in &lings {
+                    if Some(ling.id()) == scout {
+                        continue;
+                    }
                     if can_command(game, *ling) && is_idle_now(game, *ling) && !dispatched.contains(&ling.id()) {
                         let _ = ling.attack_position(target);
                         dispatched.push(ling.id());
@@ -448,8 +474,49 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
                 }
             }
         }
+        // The sweep runs come fight or calm: one ling away from the pack
+        // costs little, the fog hides the rest of the base, and the
+        // scout's sight joins the census - whatever it finds becomes the
+        // pack's next bite.
+        if scout.is_some_and(|id| !lings.iter().any(|ling| ling.id() == id)) {
+            scout = None;
+        }
+        if lings.len() >= SCOUT_PACK {
+            if scout.is_none() {
+                let fittest = lings
+                    .iter()
+                    .copied()
+                    .max_by_key(|ling| ling.hit_points())
+                    .expect("unreachable: the pack is not empty");
+                scout = Some(fittest.id());
+                logger.line(
+                    game.frame_count(),
+                    &format!("attack: #{} sweeps for the rest of the base", fittest.id()),
+                );
+            }
+        } else {
+            scout = None;
+        }
+        if let Some(id) = scout
+            && let Some(ling) = lings.iter().find(|ling| ling.id() == id)
+            && can_command(game, *ling)
+        {
+            if ling.distance_to_position(sweep_waypoint(target, sweep)) <= RALLY_TIGHT {
+                sweep = (sweep + 1) % SWEEP_POINTS;
+            }
+            let _ = ling.move_to(sweep_waypoint(target, sweep));
+        }
         next_frame().await;
     }
+}
+
+/// One stop of the sweep ring around the enemy base.
+fn sweep_waypoint(base: Position, index: usize) -> Position {
+    let angle = (index as f64) * std::f64::consts::TAU / SWEEP_POINTS as f64;
+    Position::new(
+        base.x + (angle.cos() * f64::from(SWEEP_RADIUS)) as i32,
+        base.y + (angle.sin() * f64::from(SWEEP_RADIUS)) as i32,
+    )
 }
 
 /// The pack's one decision for the frame, every ling follows it.
@@ -468,12 +535,15 @@ enum Tactic<'game> {
 }
 
 /// The pattern the pack runs on: a fighter within the engage reach of
-/// the pack decides the fight, and the pack bites only in force - a
-/// zealot is worth about two lings. No fighter near: the workers, then -
-/// once the raid is over - the buildings. Nothing to bite: the enemy's
-/// mineral line while the workers may still live, else the march. The
-/// pack stays on the enemy it is already biting until that one dies:
-/// switching mid-fight splits the bites.
+/// any ling decides the fight, and while the pack is many it kills the
+/// fighters first - a zealot worth about two lings, a chewed building
+/// waits. Only when the pack cannot win the fight does it split: the
+/// most beaten ling drags the fighters around, the rest raid. No fighter
+/// near: the gateways, then the workers, then - once the raid is over -
+/// the other buildings. Nothing to bite: the enemy's mineral line while
+/// the workers may still live, else the march. The pack stays on the
+/// enemy it is already biting until that one dies: switching mid-fight
+/// splits the bites.
 fn tactic<'game>(
     game: Game<'game>,
     lings: &[Unit<'game>],
@@ -482,32 +552,37 @@ fn tactic<'game>(
     focus: Option<i32>,
     target: Position,
 ) -> Tactic<'game> {
-    let near = sight
-        .fighters
-        .iter()
-        .filter(|fighter| fighter.distance_to_position(sight.center) <= ENGAGE_REACH)
-        .count();
+    // A fighter at any ling counts: the pack spreads around a base, its
+    // center tells nothing about its flanks.
+    let engages = |fighter: &Unit<'game>| lings.iter().any(|ling| fighter.distance_to_unit(*ling) <= ENGAGE_REACH);
+    let near = sight.fighters.iter().filter(|fighter| engages(fighter)).count();
     if near > 0 {
         let fighter = sight
             .fighters
             .iter()
             .copied()
-            .find(|fighter| Some(fighter.id()) == focus && fighter.distance_to_position(sight.center) <= ENGAGE_REACH)
+            .find(|fighter| Some(fighter.id()) == focus && engages(fighter))
             .or_else(|| nearest_to(&sight.fighters, sight.center))
             .expect("unreachable: near counts one");
+        // Many lings: the fighters die first, whatever else is around.
+        if lings.len() >= GROUP_ODDS * near || production_done(game) {
+            return Tactic::Bite(fighter);
+        }
+        // Too few to win the fight: two fighters or more, or one parked
+        // at a shield battery - the most beaten ling drags them around,
+        // the rest raid.
+        let at_battery = sight.buildings.iter().any(|building| {
+            building.unit_type() == UnitType::PROTOSS_SHIELD_BATTERY
+                && building.distance_to_unit(fighter) <= BATTERY_REACH
+        });
         let worker = sight
             .workers
             .iter()
             .copied()
             .find(|worker| Some(worker.id()) == focus)
             .or_else(|| nearest_to(&sight.workers, sight.center));
-        // Two fighters or more, or one parked at a shield battery: no
-        // duel. The most beaten ling drags them around, the pack raids.
-        let at_battery = sight.buildings.iter().any(|building| {
-            building.unit_type() == UnitType::PROTOSS_SHIELD_BATTERY
-                && building.distance_to_unit(fighter) <= BATTERY_REACH
-        });
         if hunt_probes
+            && worker.is_some()
             && (near >= 2 || at_battery)
             && let Some(worker) = worker
         {
@@ -518,10 +593,18 @@ fn tactic<'game>(
                 .expect("unreachable: the pack is not empty");
             return Tactic::Split { decoy, worker };
         }
-        if lings.len() >= GROUP_ODDS * near || production_done(game) {
-            return Tactic::Bite(fighter);
-        }
         return Tactic::Group;
+    }
+    // The hypothesis of the match: with the zealots dead, the gateway
+    // goes next - no gateway, no new zealots, and the workers can wait.
+    let gateways: Vec<Unit<'game>> = sight
+        .buildings
+        .iter()
+        .copied()
+        .filter(|building| building.unit_type() == UnitType::PROTOSS_GATEWAY)
+        .collect();
+    if let Some(gateway) = nearest_to(&gateways, sight.center) {
+        return Tactic::Bite(gateway);
     }
     if let Some(worker) = sight
         .workers
