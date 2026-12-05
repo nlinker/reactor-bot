@@ -39,8 +39,9 @@ const SWEEP_POINTS: usize = 25;
 const SWEEP_REACH: i32 = 25 * 32;
 
 /// The map-wide sweep: rows and columns a stride apart over the whole
-/// map, expansions included.
-const SWEEP_MAP_STEP: i32 = 16 * 32;
+/// map, expansions included. Dense enough to leave no ring unswept
+/// between the base grid and the nearest map stops.
+const SWEEP_MAP_STEP: i32 = 8 * 32;
 
 /// The ring the pack closes on around a fighter (pixels). A zealot
 /// inside it finds no gap to run for the shield battery through.
