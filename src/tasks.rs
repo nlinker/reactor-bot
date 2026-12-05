@@ -9,6 +9,7 @@ use crate::{
     ENGAGE_SPEED,
     intel::{Enemy, Intel},
     log::Logger,
+    micro::{is_fighter, kite_step, stride},
     reactor::{next_frame, sleep, until},
     treasury::{Priority, Treasury},
 };
@@ -382,8 +383,23 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
         match next {
             Tactic::Bite(enemy) => {
                 for ling in &lings {
+                    // Already on the bite: the micro decides whether this
+                    // ling darts out of the enemy's swings, otherwise it
+                    // stays on the bite.
+                    if ling.order_target() == Some(enemy) {
+                        if can_command(game, *ling)
+                            && let Some(step) = kite_step(*ling, enemy, lings.len())
+                        {
+                            let _ = ling.move_to(step);
+                            logger.line(
+                                game.frame_count(),
+                                &format!("attack: #{} steps out of the swings", ling.id()),
+                            );
+                        }
+                        continue;
+                    }
                     dispatched.retain(|&id| id != ling.id());
-                    if ling.order_target() == Some(enemy) || !can_command(game, *ling) {
+                    if !can_command(game, *ling) {
                         continue;
                     }
                     // A fighter gets surrounded first: each ling takes its
@@ -636,17 +652,6 @@ fn slow_at_first_blood(game: Game<'_>, slowed: &mut bool, logger: &Logger) {
     logger.line(game.frame_count(), "attack: first blood, the game slows down");
 }
 
-/// A ground fighter for the census: no workers, no buildings, no flyers,
-/// no larvae or eggs.
-fn is_fighter(unit: &Unit<'_>) -> bool {
-    let unit_type = unit.unit_type();
-    !unit_type.is_worker()
-        && !unit_type.is_building()
-        && !unit_type.is_flyer()
-        && unit_type != UnitType::ZERG_LARVA
-        && unit_type != UnitType::ZERG_EGG
-}
-
 /// Whether the unit may take a new command: at most one per interval, and
 /// none while the previous one is still landing through the latency.
 fn can_command(game: Game<'_>, unit: Unit<'_>) -> bool {
@@ -658,19 +663,6 @@ fn can_command(game: Game<'_>, unit: Unit<'_>) -> bool {
 /// mistake, the following push is just early.
 fn production_done(game: Game<'_>) -> bool {
     !own_units(game).any(|unit| matches!(unit.unit_type(), UnitType::ZERG_LARVA | UnitType::ZERG_EGG))
-}
-
-/// One stride from `from` toward `to`, landing on `to` when it is nearer
-/// than the stride itself.
-fn stride(from: Position, to: Position, step: i32) -> Position {
-    let dx = f64::from(to.x - from.x);
-    let dy = f64::from(to.y - from.y);
-    let dist = dx.hypot(dy);
-    if dist <= f64::from(step) {
-        return to;
-    }
-    let k = f64::from(step) / dist;
-    Position::new(from.x + (dx * k) as i32, from.y + (dy * k) as i32)
 }
 
 /// The enemy start location for the ground scout: not ours and not the
