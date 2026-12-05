@@ -79,6 +79,9 @@ impl<'game> Bot<'game> for ReactorBot<'game> {
 
         // Fast-forward, single player only.
         game.set_local_speed(LOCAL_SPEED_START);
+        // No command deduplication: the logs must show every order as
+        // issued, the tasks throttle themselves instead.
+        game.set_command_optimization_level(0);
 
         let me = game.self_player().expect("the bot plays a match, not a replay");
         let logger = Rc::new(Logger::open());

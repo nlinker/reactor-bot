@@ -18,30 +18,30 @@ const HEARTBEAT_FRAMES: i32 = 600;
 /// Maximum distance from an owned resource depot to a mineral patch (pixels).
 const MINERAL_DEPOT_RADIUS: i32 = 10 * 32;
 
-/// Lings that trigger the push out of the rally.
-const PUSH_LINGS: usize = 6;
-
 /// How far the rally sits from the army target (pixels).
 const RALLY_STANDOFF: i32 = 12 * 32;
 
-/// Close enough to the rally to stand and wait (pixels).
+/// Close enough to the rally or the ambush point to stand and wait (pixels).
 const RALLY_TIGHT: i32 = 3 * 32;
 
-/// Who counts into the local force balance around a ling (pixels).
-const BALANCE_REACH: i32 = 6 * 32;
+/// How close a fighter must come to the pack to decide the fight (pixels).
+const ENGAGE_REACH: i32 = 10 * 32;
 
-/// Close enough for the enemy to swing at the ling (pixels).
-const MELEE_REACH: i32 = 2 * 32;
+/// A zealot is worth about two lings: the pack bites when it outnumbers
+/// the nearby fighters this many times over.
+const GROUP_ODDS: usize = 2;
 
-/// A probe with a fighter this close to it counts as guarded (pixels).
-const GUARD_REACH: i32 = 5 * 32;
-
-/// One sidestep away from a fighter (pixels).
-const DODGE_STEP: i32 = 6 * 32;
+/// Frames between two commands to the same unit: BW refuses overly
+/// frequent orders, and even accepted ones cancel attack swings.
+const COMMAND_INTERVAL: i32 = 12;
 
 /// Game speed once the lings engage: the whole build-up and the march run
 /// at the fastest speed, the fight itself is watchable.
 const ENGAGE_SPEED: i32 = 1;
+
+/// How long after the last probe sighting the raid keeps hunting workers
+/// before it turns on the buildings (frames).
+const PROBE_PATIENCE: i32 = 600;
 
 /// Logs a line now and then: proof that the reactor ticks.
 pub async fn heartbeat<'game>(game: Game<'game>, logger: Rc<Logger>) {
@@ -286,15 +286,16 @@ async fn trip_and_report<'game>(
     Ok(())
 }
 
-/// The army driver: every zergling attack-moves to the enemy. The target
-/// is the scouted location, else the start location deduced from the
-/// unchecked ones, else the map center - and a fresh target re-points
-/// everyone, the lings on their way included. Lings that hatched after the
-/// last re-point join by themselves. Beside the march, the micro: a ling
-/// with an enemy in sight bites it on purpose, the workers first - but
-/// only in force, a lone pair feeding two zealots buys nothing. An
-/// outnumbered ling falls back to the rally and the pairs wait there
-/// until enough have gathered, then push together.
+/// The army driver: one tactic for the whole pack, picked from what the
+/// lings have collectively seen. The pack focus-fires one enemy at a
+/// time - the nearest fighter when it outnumbers the nearby fighters, the
+/// workers when no fighter is near, the buildings once the raid is over.
+/// Outnumbered, it groups up at the rally out of the enemy's reach and
+/// waits for the pairs to make it a pack. With nothing to bite it sits at
+/// the mineral line while the workers may still live, else it marches.
+/// The army target is the scouted location, else the deduced one, else
+/// the map center - a fresh target re-points everyone, the lings on
+/// their way included, and idle lings join the march by themselves.
 pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) {
     let me = game.self_player().expect("the bot plays a match, not a replay");
     let mine = me.start_location();
@@ -302,8 +303,10 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
     let center = Position::new(game.map_width() * 16, game.map_height() * 16);
     let mut sent_to: Option<Position> = None;
     let mut dispatched: Vec<i32> = Vec::new();
-    let mut holding: Vec<i32> = Vec::new();
     let mut slowed = false;
+    let mut last_probes = 0;
+    let mut probes_ever_seen = false;
+    let mut last_tactic = String::new();
     loop {
         let target = match intel.enemy() {
             Some(enemy) => Position::new(enemy.location.x * 32 + 16, enemy.location.y * 32 + 16),
@@ -315,6 +318,10 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
         let lings: Vec<Unit<'_>> = own_units(game)
             .filter(|unit| unit.unit_type() == UnitType::ZERG_ZERGLING)
             .collect();
+        if lings.is_empty() {
+            next_frame().await;
+            continue;
+        }
         if sent_to != Some(target) {
             dispatched.clear();
             for ling in &lings {
@@ -327,86 +334,57 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
             );
             sent_to = Some(target);
         }
-        let rally = pull_back(target, home);
-        // The push: once enough lings exist - or no more will, the
-        // production is done - the waiting ones stop holding and march.
-        if !holding.is_empty() && (lings.len() >= PUSH_LINGS || production_done(game)) {
+        // The raid is on while any ling sees a worker, and before the
+        // first sighting it is on too: a base almost surely has its
+        // workers. Once they have been seen and none has been for a
+        // while, they are dead or gone and the buildings are fair game.
+        let sight = pack_sight(game, &lings);
+        let hunt_probes = if !sight.workers.is_empty() {
+            last_probes = game.frame_count();
+            probes_ever_seen = true;
+            true
+        } else {
+            !probes_ever_seen || game.frame_count() - last_probes <= PROBE_PATIENCE
+        };
+        let next = tactic(game, &lings, &sight, hunt_probes);
+        let label = tactic_label(&next);
+        if label != last_tactic {
             logger.line(
                 game.frame_count(),
-                &format!("attack: {} held lings push, {} lings total", holding.len(), lings.len()),
+                &format!("attack: pack of {} -> {}", lings.len(), label),
             );
-            holding.clear();
+            last_tactic = label;
         }
-        for ling in &lings {
-            // The doctrine: the workers die first, the fighters are a job
-            // for the group. A probe with no fighter over it is bitten on
-            // sight, whatever the odds.
-            if let Some(probe) = raid_target(game, *ling) {
-                dispatched.retain(|&id| id != ling.id());
-                holding.retain(|&id| id != ling.id());
-                if ling.order_target() != Some(probe) {
-                    slow_at_first_blood(game, &mut slowed, &logger);
-                    let _ = ling.attack_unit(probe);
-                    logger.line(
-                        game.frame_count(),
-                        &format!("attack: #{} raids probe #{}", ling.id(), probe.id()),
-                    );
-                }
-                continue;
-            }
-            let enemy = pick_target(game, *ling);
-            let fight = !outnumbered(game, *ling) || in_melee(game, *ling);
-            match enemy {
-                Some(enemy) if fight => {
-                    // The march order is dropped, so the ling falls back
-                    // onto the army target once its fight is over.
+        match next {
+            Tactic::Bite(enemy) => {
+                for ling in &lings {
                     dispatched.retain(|&id| id != ling.id());
-                    holding.retain(|&id| id != ling.id());
-                    if ling.order_target() != Some(enemy) {
+                    if ling.order_target() != Some(enemy) && can_command(game, *ling) {
                         slow_at_first_blood(game, &mut slowed, &logger);
                         let _ = ling.attack_unit(enemy);
-                        logger.line(
-                            game.frame_count(),
-                            &format!(
-                                "attack: #{} bites {} #{}",
-                                ling.id(),
-                                enemy.unit_type().name(),
-                                enemy.id()
-                            ),
-                        );
                     }
                 }
-                Some(_) if workers_in_sight(game, *ling) => {
-                    // The probes live but stand guarded: sidestep the
-                    // fighters and stay in their face, the next stray probe
-                    // is a stride away. Not a retreat - the ling does not
-                    // leave the fight area.
-                    if let Some(fighter) =
-                        fighter_within(game, *ling, BALANCE_REACH).filter(|_| !command_in_flight(game, *ling))
-                    {
-                        let _ = ling.move_to(dodge_from(*ling, fighter));
-                    }
-                }
-                Some(_) => {
-                    // No probes left and the fighters hold the field: back
-                    // to the rally, group up, push together.
-                    if !holding.contains(&ling.id()) {
-                        holding.push(ling.id());
-                        logger.line(game.frame_count(), &format!("attack: #{} falls back", ling.id()));
-                    }
-                    if !command_in_flight(game, *ling) {
+            }
+            Tactic::Group => {
+                let rally = pull_back(target, home);
+                for ling in &lings {
+                    dispatched.retain(|&id| id != ling.id());
+                    if can_command(game, *ling) {
                         let _ = ling.move_to(rally);
                     }
                 }
-                None if holding.contains(&ling.id()) => {
-                    // Nothing in sight anymore: wait for the pairs at the
-                    // rally, out of the zealots' reach.
-                    if is_idle_now(game, *ling) && ling.distance_to_position(rally) > RALLY_TIGHT {
-                        let _ = ling.move_to(rally);
+            }
+            Tactic::Ambush(patch) => {
+                for ling in &lings {
+                    dispatched.retain(|&id| id != ling.id());
+                    if can_command(game, *ling) && ling.distance_to_position(patch.position()) > RALLY_TIGHT {
+                        let _ = ling.move_to(patch.position());
                     }
                 }
-                None => {
-                    if is_idle_now(game, *ling) && !dispatched.contains(&ling.id()) {
+            }
+            Tactic::March => {
+                for ling in &lings {
+                    if can_command(game, *ling) && is_idle_now(game, *ling) && !dispatched.contains(&ling.id()) {
                         let _ = ling.attack_position(target);
                         dispatched.push(ling.id());
                         logger.line(
@@ -421,6 +399,113 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
     }
 }
 
+/// The pack's one decision for the frame, every ling follows it.
+enum Tactic<'game> {
+    /// The whole pack focus-fires this enemy.
+    Bite(Unit<'game>),
+    /// Outnumbered: group up at the rally and wait for the pairs.
+    Group,
+    /// No bite in sight: wait at the mineral line for the workers.
+    Ambush(Unit<'game>),
+    /// Nothing seen: march to the army target.
+    March,
+}
+
+/// The pattern the pack runs on: a fighter within the engage reach of
+/// the pack decides the fight, and the pack bites only in force - a
+/// zealot is worth about two lings. No fighter near: the workers, then -
+/// once the raid is over - the buildings. Nothing to bite: the mineral
+/// line while the workers may still live, else the march.
+fn tactic<'game>(game: Game<'game>, lings: &[Unit<'game>], sight: &Sight<'game>, hunt_probes: bool) -> Tactic<'game> {
+    let near = sight
+        .fighters
+        .iter()
+        .filter(|fighter| fighter.distance_to_position(sight.center) <= ENGAGE_REACH)
+        .count();
+    if near > 0 {
+        let fighter = nearest_to(&sight.fighters, sight.center).expect("unreachable: near counts one");
+        if lings.len() >= GROUP_ODDS * near || production_done(game) {
+            return Tactic::Bite(fighter);
+        }
+        return Tactic::Group;
+    }
+    if let Some(worker) = nearest_to(&sight.workers, sight.center) {
+        return Tactic::Bite(worker);
+    }
+    if !hunt_probes && let Some(building) = nearest_to(&sight.buildings, sight.center) {
+        return Tactic::Bite(building);
+    }
+    if let Some(patch) = nearest_to(&sight.patches, sight.center) {
+        return Tactic::Ambush(patch);
+    }
+    Tactic::March
+}
+
+/// What the lings have collectively seen this frame: the enemies by kind
+/// and the pack's center, the reference point for near and far.
+struct Sight<'game> {
+    center: Position,
+    fighters: Vec<Unit<'game>>,
+    workers: Vec<Unit<'game>>,
+    buildings: Vec<Unit<'game>>,
+    patches: Vec<Unit<'game>>,
+}
+
+/// Gathers what any ling sees, each unit once.
+fn pack_sight<'game>(game: Game<'game>, lings: &[Unit<'game>]) -> Sight<'game> {
+    let me = game.self_player().expect("the bot plays a match, not a replay");
+    let mut sight = Sight {
+        center: Position::new(
+            lings.iter().map(|ling| ling.position().x).sum::<i32>() / lings.len() as i32,
+            lings.iter().map(|ling| ling.position().y).sum::<i32>() / lings.len() as i32,
+        ),
+        fighters: Vec::new(),
+        workers: Vec::new(),
+        buildings: Vec::new(),
+        patches: Vec::new(),
+    };
+    let mut seen: Vec<i32> = Vec::new();
+    for ling in lings {
+        for unit in ling.units_in_radius(ling.unit_type().sight_range()) {
+            if !unit.exists() || seen.contains(&unit.id()) || unit.player() == me {
+                continue;
+            }
+            seen.push(unit.id());
+            let unit_type = unit.unit_type();
+            if unit_type.is_mineral_field() {
+                sight.patches.push(unit);
+            } else if !unit.player().is_enemy(me) {
+                // A bystander: critters, allied or neutral units.
+            } else if unit_type.is_worker() {
+                sight.workers.push(unit);
+            } else if unit_type.is_building() {
+                sight.buildings.push(unit);
+            } else if is_fighter(&unit) {
+                sight.fighters.push(unit);
+            }
+        }
+    }
+    sight
+}
+
+/// The unit of the list nearest to the reference point.
+fn nearest_to<'game>(units: &[Unit<'game>], from: Position) -> Option<Unit<'game>> {
+    units.iter().copied().min_by_key(|unit| unit.distance_to_position(from))
+}
+
+/// One log line per switch: what the pack went for.
+fn tactic_label(tactic: &Tactic<'_>) -> String {
+    match tactic {
+        Tactic::Bite(enemy) => format!("bite {} #{}", enemy.unit_type().name(), enemy.id()),
+        Tactic::Group => String::from("group up at the rally"),
+        Tactic::Ambush(patch) => {
+            let tile = patch.tile_position();
+            format!("ambush the minerals at {},{}", tile.x, tile.y)
+        }
+        Tactic::March => String::from("march"),
+    }
+}
+
 /// Slows the game down once, at the first bite of the match: everything
 /// before that runs at the fastest speed.
 fn slow_at_first_blood(game: Game<'_>, slowed: &mut bool, logger: &Logger) {
@@ -432,23 +517,8 @@ fn slow_at_first_blood(game: Game<'_>, slowed: &mut bool, logger: &Logger) {
     logger.line(game.frame_count(), "attack: first blood, the game slows down");
 }
 
-/// The lings gather and attack in force: a zealot is worth about two
-/// lings, so a ling picks its fight only when the lings around it are at
-/// least twice the enemy fighters around it.
-fn outnumbered<'game>(game: Game<'game>, ling: Unit<'game>) -> bool {
-    count_fighters(game, ling, true) < 2 * count_fighters(game, ling, false)
-}
-
-/// The fighters of one side within the balance reach of the ling.
-fn count_fighters<'game>(game: Game<'game>, unit: Unit<'game>, mine: bool) -> usize {
-    let me = game.self_player().expect("the bot plays a match, not a replay");
-    unit.units_in_radius(BALANCE_REACH)
-        .filter(|other| other.exists() && (other.player() == me) == mine && is_fighter(other))
-        .count()
-}
-
-/// A ground fighter for the force balance: no workers, no buildings, no
-/// flyers, no larvae or eggs.
+/// A ground fighter for the census: no workers, no buildings, no flyers,
+/// no larvae or eggs.
 fn is_fighter(unit: &Unit<'_>) -> bool {
     let unit_type = unit.unit_type();
     !unit_type.is_worker()
@@ -458,60 +528,10 @@ fn is_fighter(unit: &Unit<'_>) -> bool {
         && unit_type != UnitType::ZERG_EGG
 }
 
-/// An enemy fighter already in swing range: biting back beats running,
-/// the ling is not getting away anyway.
-fn in_melee<'game>(game: Game<'game>, ling: Unit<'game>) -> bool {
-    let me = game.self_player().expect("the bot plays a match, not a replay");
-    ling.units_in_radius(MELEE_REACH)
-        .any(|other| other.exists() && other.player().is_enemy(me) && is_fighter(&other))
-}
-
-/// The probe worth raiding: the nearest enemy worker in sight with no
-/// enemy fighter standing over it. While the workers live they die first,
-/// the fighters are a job for the group.
-fn raid_target<'game>(game: Game<'game>, ling: Unit<'game>) -> Option<Unit<'game>> {
-    let me = game.self_player().expect("the bot plays a match, not a replay");
-    ling.units_in_radius(ling.unit_type().sight_range())
-        .filter(|unit| unit.exists() && unit.player().is_enemy(me) && unit.unit_type().is_worker())
-        .filter(|worker| fighter_within(game, *worker, GUARD_REACH).is_none())
-        .min_by_key(|worker| ling.distance_to_unit(*worker))
-}
-
-/// Whether any enemy worker is in the ling's sight: the raid phase is on
-/// while one is seen.
-fn workers_in_sight<'game>(game: Game<'game>, ling: Unit<'game>) -> bool {
-    let me = game.self_player().expect("the bot plays a match, not a replay");
-    ling.units_in_radius(ling.unit_type().sight_range())
-        .any(|unit| unit.exists() && unit.player().is_enemy(me) && unit.unit_type().is_worker())
-}
-
-/// The nearest enemy fighter within the reach of the unit.
-fn fighter_within<'game>(game: Game<'game>, unit: Unit<'game>, reach: i32) -> Option<Unit<'game>> {
-    let me = game.self_player().expect("the bot plays a match, not a replay");
-    unit.units_in_radius(reach)
-        .filter(|other| other.exists() && other.player().is_enemy(me) && is_fighter(other))
-        .min_by_key(|other| unit.distance_to_unit(*other))
-}
-
-/// The sidestep: a stride straight away from the fighter, staying in the
-/// fight area. Not a retreat.
-fn dodge_from(ling: Unit<'_>, fighter: Unit<'_>) -> Position {
-    let from = ling.position();
-    let threat = fighter.position();
-    let dx = f64::from(from.x - threat.x);
-    let dy = f64::from(from.y - threat.y);
-    let dist = dx.hypot(dy);
-    if dist == 0.0 {
-        return from;
-    }
-    let k = f64::from(DODGE_STEP) / dist;
-    Position::new(from.x + (dx * k) as i32, from.y + (dy * k) as i32)
-}
-
-/// Whether the unit's last command may still be landing: issuing a new one
-/// earlier would pile up behind it.
-fn command_in_flight(game: Game<'_>, unit: Unit<'_>) -> bool {
-    unit.last_command_frame() + game.latency_frames() > game.frame_count()
+/// Whether the unit may take a new command: at most one per interval, and
+/// none while the previous one is still landing through the latency.
+fn can_command(game: Game<'_>, unit: Unit<'_>) -> bool {
+    unit.last_command_frame() + game.latency_frames().max(COMMAND_INTERVAL) <= game.frame_count()
 }
 
 /// Whether no larva and no egg is left: nothing more will hatch, the held
@@ -532,32 +552,6 @@ fn pull_back(target: Position, home: Position) -> Position {
     }
     let k = f64::from(RALLY_STANDOFF) / dist;
     Position::new(target.x + (dx * k) as i32, target.y + (dy * k) as i32)
-}
-
-/// The enemy worth this ling's next bite: the one it is already biting if
-/// that is a worker (no re-picking churn mid-chase), else the nearest
-/// worker in sight, else the nearest enemy. Workers die first: a rush that
-/// trades lings for workers wins on economy.
-fn pick_target<'game>(game: Game<'game>, ling: Unit<'game>) -> Option<Unit<'game>> {
-    let me = game.self_player().expect("the bot plays a match, not a replay");
-    if let Some(current) = ling
-        .order_target()
-        .filter(|current| current.exists() && current.player().is_enemy(me) && current.unit_type().is_worker())
-    {
-        return Some(current);
-    }
-    let enemies: Vec<Unit<'game>> = ling
-        .units_in_radius(ling.unit_type().sight_range())
-        .filter(|unit| unit.exists() && unit.player().is_enemy(me))
-        .collect();
-    let nearest = |workers: bool| {
-        enemies
-            .iter()
-            .copied()
-            .filter(|unit| unit.unit_type().is_worker() == workers)
-            .min_by_key(|unit| ling.distance_to_unit(*unit))
-    };
-    nearest(true).or_else(|| nearest(false))
 }
 
 /// The enemy start location for the ground scout: not ours and not the
