@@ -52,4 +52,14 @@ impl Intel {
             .collect();
         if unchecked.len() == 1 { Some(unchecked[0]) } else { None }
     }
+
+    /// The start locations no scout has checked yet: not ours, not marked
+    /// checked.
+    pub fn unchecked_starts(&self, mine: TilePosition, all: &[TilePosition]) -> Vec<TilePosition> {
+        let checked = &self.0.borrow().checked;
+        all.iter()
+            .copied()
+            .filter(|tile| *tile != mine && !checked.contains(tile))
+            .collect()
+    }
 }

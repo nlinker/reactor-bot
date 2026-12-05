@@ -5,7 +5,13 @@ use std::{collections::HashMap, fmt, rc::Rc};
 
 use bwapi::{Error, Game, Position, TilePosition, Unit, UnitQuery, UnitType};
 
-use crate::{intel::{Enemy, Intel}, log::Logger, reactor::{next_frame, sleep, until}, treasury::{Priority, Treasury}, ENGAGE_SPEED};
+use crate::{
+    ENGAGE_SPEED,
+    intel::{Enemy, Intel},
+    log::Logger,
+    reactor::{next_frame, sleep, until},
+    treasury::{Priority, Treasury},
+};
 
 /// Frames between heartbeat lines.
 const HEARTBEAT_FRAMES: i32 = 600;
@@ -316,7 +322,27 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
             Some(enemy) => Position::new(enemy.location.x * 32 + 16, enemy.location.y * 32 + 16),
             None => match intel.deduced_enemy(mine, &game.start_locations()) {
                 Some(tile) => Position::new(tile.x * 32 + 16, tile.y * 32 + 16),
-                None => center,
+                None => {
+                    // Nothing known yet: the pack runs the diagonal,
+                    // through the map center toward the farthest start
+                    // location no scout has checked. The center is a
+                    // pass-through, never a stop.
+                    let mut unchecked = intel.unchecked_starts(mine, &game.start_locations());
+                    if unchecked.is_empty() {
+                        unchecked = game
+                            .start_locations()
+                            .iter()
+                            .copied()
+                            .filter(|tile| *tile != mine)
+                            .collect();
+                    }
+                    unchecked
+                        .iter()
+                        .copied()
+                        .max_by_key(|tile| home.distance_squared(Position::new(tile.x * 32 + 16, tile.y * 32 + 16)))
+                        .map(|tile| Position::new(tile.x * 32 + 16, tile.y * 32 + 16))
+                        .unwrap_or(center)
+                }
             },
         };
         let lings: Vec<Unit<'_>> = own_units(game)
@@ -405,14 +431,19 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
                 }
             }
             Tactic::March => {
+                // Every idle ling joins or keeps marching: a hatched one
+                // on the base and one stalled on the way get the order
+                // alike, the throttle bounds the churn.
                 for ling in &lings {
-                    if can_command(game, *ling) && is_idle_now(game, *ling) && !dispatched.contains(&ling.id()) {
+                    if can_command(game, *ling) && is_idle_now(game, *ling) {
+                        if !dispatched.contains(&ling.id()) {
+                            dispatched.push(ling.id());
+                            logger.line(
+                                game.frame_count(),
+                                &format!("attack: #{} joins, to {},{}", ling.id(), target.x, target.y),
+                            );
+                        }
                         let _ = ling.attack_position(target);
-                        dispatched.push(ling.id());
-                        logger.line(
-                            game.frame_count(),
-                            &format!("attack: #{} joins, to {},{}", ling.id(), target.x, target.y),
-                        );
                     }
                 }
             }
