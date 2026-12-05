@@ -5,12 +5,7 @@ use std::{collections::HashMap, fmt, rc::Rc};
 
 use bwapi::{Error, Game, Position, TilePosition, Unit, UnitQuery, UnitType};
 
-use crate::{
-    intel::{Enemy, Intel},
-    log::Logger,
-    reactor::{next_frame, sleep, until},
-    treasury::{Priority, Treasury},
-};
+use crate::{intel::{Enemy, Intel}, log::Logger, reactor::{next_frame, sleep, until}, treasury::{Priority, Treasury}, ENGAGE_SPEED};
 
 /// Frames between heartbeat lines.
 const HEARTBEAT_FRAMES: i32 = 600;
@@ -51,10 +46,6 @@ const GROUP_ODDS: usize = 2;
 /// Frames between two commands to the same unit: BW refuses overly
 /// frequent orders, and even accepted ones cancel attack swings.
 const COMMAND_INTERVAL: i32 = 12;
-
-/// Game speed once the lings engage. Zero for now: the whole match runs
-/// at the fastest speed, the slowdown is disabled.
-const ENGAGE_SPEED: i32 = 0;
 
 /// Logs a line now and then: proof that the reactor ticks.
 pub async fn heartbeat<'game>(game: Game<'game>, logger: Rc<Logger>) {
