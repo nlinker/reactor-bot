@@ -1,7 +1,7 @@
 //! The strategy as async tasks. A task sees the game through `Game` and
 //! owned queries only, see the plan's frame rule.
 
-use std::{collections::HashMap, fmt, rc::Rc};
+use std::{fmt, rc::Rc};
 
 use bwapi::{Error, Game, Position, TilePosition, Unit, UnitQuery, UnitType};
 
@@ -37,6 +37,10 @@ const SWEEP_POINTS: usize = 25;
 
 /// The pack near enough to the base to sweep instead of marching (pixels).
 const SWEEP_REACH: i32 = 25 * 32;
+
+/// The map-wide sweep: rows and columns a stride apart over the whole
+/// map, expansions included.
+const SWEEP_MAP_STEP: i32 = 16 * 32;
 
 /// The ring the pack closes on around a fighter (pixels). A zealot
 /// inside it finds no gap to run for the shield battery through.
@@ -317,7 +321,9 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
     let mut slowed = false;
     let mut last_tactic = String::new();
     let mut focus: Option<i32> = None;
-    let mut sweep_at: HashMap<i32, usize> = HashMap::new();
+    let mut sweeping = false;
+    let mut sweep_next: usize = 0;
+    let mut sweep_order: Option<Vec<Position>> = None;
     loop {
         let target = match intel.enemy() {
             Some(enemy) => Position::new(enemy.location.x * 32 + 16, enemy.location.y * 32 + 16),
@@ -365,9 +371,23 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
             );
             sent_to = Some(target);
         }
-        // What the pack sees decides the frame.
+        // What the pack sees decides the frame. Once the pack has run
+        // out of things to bite and started sweeping, it keeps sweeping -
+        // over the whole map, not one base square - until something
+        // found hands control back to the tactics.
         let sight = pack_sight(game, &lings);
-        let next = tactic(game, &lings, &sight, focus, target);
+        let mut next = tactic(game, &lings, &sight, focus, target);
+        next = match next {
+            Tactic::March if sweeping => Tactic::Sweep,
+            Tactic::Sweep => {
+                sweeping = true;
+                next
+            }
+            other => {
+                sweeping = false;
+                other
+            }
+        };
         focus = match &next {
             Tactic::Bite(enemy) => Some(enemy.id()),
             _ => None,
@@ -429,21 +449,34 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
                 }
             }
             Tactic::Sweep => {
-                // Every ling walks its own stops through the grid, one
-                // stride at a time. An idle ling has finished its stop -
-                // reached it or given up on it, water and cliffs count
-                // too - so it takes the next one.
+                // One shared worklist for the whole pack: the base grid
+                // first, then the map itself, the stops nearest to the
+                // enemy base first - the expansions are what the fog
+                // still hides, and the near ones first. An idle ling has
+                // finished its stop - reached it or given up on it, water
+                // and cliffs count too - so it grabs the next one; many
+                // lings split the list, none walks it alone.
+                if sweep_order.is_none() {
+                    let mut stops: Vec<Position> = (0..map_sweep_stops(game))
+                        .map(|index| map_waypoint(game, index))
+                        .collect();
+                    stops.sort_by_key(|stop| stop.distance_squared(target));
+                    sweep_order = Some(stops);
+                }
+                let order = sweep_order.as_ref().expect("unreachable: built just above");
                 for ling in &lings {
                     dispatched.retain(|&id| id != ling.id());
                     if !is_idle_now(game, *ling) {
                         continue;
                     }
-                    let next = match sweep_at.get(&ling.id()) {
-                        Some(at) => (*at + 1) % SWEEP_POINTS,
-                        None => ling.id() as usize % SWEEP_POINTS,
+                    let at = sweep_next;
+                    sweep_next += 1;
+                    let stop = if at < SWEEP_POINTS {
+                        sweep_waypoint(target, at)
+                    } else {
+                        order[(at - SWEEP_POINTS) % order.len()]
                     };
-                    sweep_at.insert(ling.id(), next);
-                    let _ = ling.move_to(sweep_waypoint(target, next));
+                    let _ = ling.move_to(stop);
                 }
             }
             Tactic::March => {
@@ -583,6 +616,26 @@ fn sweep_waypoint(base: Position, index: usize) -> Position {
         base.x - SWEEP_SPAN + (col as i32) * SWEEP_STEP,
         base.y - SWEEP_SPAN + (row as i32) * SWEEP_STEP,
     )
+}
+
+/// One stop of the map-wide sweep: rows walk across the whole map and
+/// zigzag back, so a pack cycling the stops sees every expansion.
+fn map_waypoint(game: Game<'_>, index: usize) -> Position {
+    let step = SWEEP_MAP_STEP;
+    let cols = ((game.map_width() * 32 + step - 1) / step) as usize;
+    let row = index / cols;
+    let col = index % cols;
+    let col = if row % 2 == 1 { cols - 1 - col } else { col };
+    Position::new((col as i32) * step + step / 2, (row as i32) * step + step / 2)
+}
+
+/// How many stops the map-wide sweep has: the map square tiled by the
+/// sweep stride.
+fn map_sweep_stops(game: Game<'_>) -> usize {
+    let step = SWEEP_MAP_STEP;
+    let cols = ((game.map_width() * 32 + step - 1) / step) as usize;
+    let rows = ((game.map_height() * 32 + step - 1) / step) as usize;
+    cols * rows
 }
 
 /// What the lings have collectively seen this frame: the enemies by kind
