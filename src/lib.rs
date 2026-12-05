@@ -3,6 +3,7 @@ mod log;
 mod reactor;
 mod strategy;
 mod tasks;
+mod treasury;
 
 use std::rc::Rc;
 

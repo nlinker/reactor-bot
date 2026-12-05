@@ -9,6 +9,7 @@ use crate::{
     intel::{Enemy, Intel},
     log::Logger,
     reactor::{next_frame, sleep, until},
+    treasury::{Priority, Treasury},
 };
 
 /// Frames between heartbeat lines.
@@ -16,9 +17,6 @@ const HEARTBEAT_FRAMES: i32 = 600;
 
 /// Maximum distance from an owned resource depot to a mineral patch (pixels).
 const MINERAL_DEPOT_RADIUS: i32 = 10 * 32;
-
-/// The pool price.
-const POOL_MINERALS: i32 = 200;
 
 /// Logs a line now and then: proof that the reactor ticks.
 pub async fn heartbeat<'game>(game: Game<'game>, logger: Rc<Logger>) {
@@ -73,23 +71,29 @@ pub fn send_drone_to_mine<'game>(game: Game<'game>, drone: Unit<'game>, taken: &
 
 /// Orders one larva to morph into the unit type. The hatchery-wide `train`
 /// routes every order to the same first larva when issued in one frame, so
-/// the rush morphs the larvae explicitly, one by one. The order being
-/// refused is an error.
+/// the rush morphs the larvae explicitly, one by one. The price and the
+/// supply come from the treasury as an army claim, and the call returns
+/// only once the morph has landed: only then is the price spent. The order
+/// being refused is an error.
 pub async fn morph_larva<'game>(
     game: Game<'game>,
+    treasury: &Treasury,
     larva: Unit<'game>,
     unit_type: UnitType,
     logger: &Logger,
 ) -> Result<(), BuildError> {
     let name = unit_type.name();
-    let me = game.self_player().expect("the bot plays a match, not a replay");
-    until(game, |_| {
-        me.minerals() >= unit_type.mineral_price()
-            && me.supply_used() + unit_type.supply_required() <= me.supply_total()
-    })
-    .await;
+    let _claim = treasury
+        .reserve(
+            game,
+            unit_type.mineral_price(),
+            unit_type.supply_required(),
+            Priority::Army,
+        )
+        .await;
     larva.morph(unit_type).map_err(BuildError::Train)?;
     logger.line(game.frame_count(), &format!("{name}: ordered, larva #{}", larva.id()));
+    until(game, |_| larva.unit_type() != UnitType::ZERG_LARVA).await;
     Ok(())
 }
 
@@ -101,7 +105,7 @@ pub async fn morph_larva<'game>(
 /// orders to the same first larva - and the ids of the ordered ones are
 /// remembered: the morph lands after the latency frame, the fresh larva
 /// query would find the same one again.
-pub async fn lings<'game>(game: Game<'game>, logger: Rc<Logger>) {
+pub async fn lings<'game>(game: Game<'game>, treasury: Treasury, logger: Rc<Logger>) {
     let me = game.self_player().expect("the bot plays a match, not a replay");
     let mut morphing: Vec<i32> = Vec::new();
     loop {
@@ -118,15 +122,14 @@ pub async fn lings<'game>(game: Game<'game>, logger: Rc<Logger>) {
         } else {
             UnitType::ZERG_OVERLORD
         };
-        let Some(larva) = own_units(game)
-            .filter(|unit| unit.unit_type() == UnitType::ZERG_LARVA && !morphing.contains(&unit.id()))
-            .next()
+        let Some(larva) =
+            own_units(game).find(|unit| unit.unit_type() == UnitType::ZERG_LARVA && !morphing.contains(&unit.id()))
         else {
             next_frame().await;
             continue;
         };
         morphing.push(larva.id());
-        if morph_larva(game, larva, unit_type, &logger).await.is_err() {
+        if morph_larva(game, &treasury, larva, unit_type, &logger).await.is_err() {
             // The order was refused, the larva gets another chance later.
             morphing.retain(|&id| id != larva.id());
             next_frame().await;
@@ -435,20 +438,30 @@ pub async fn wait_for<'game>(game: Game<'game>, unit_type: UnitType) -> Unit<'ga
     own_unit(game, unit_type).expect("unreachable: the same-frame query just found this unit")
 }
 
-/// Builds a structure a drone morphs into, near the start location: waits
-/// for the minerals, picks a drone, sends it to the place, returns the
-/// building once the morph has started (only then are the minerals spent).
-/// Every failure is an error, see `BuildError`.
+/// Builds a structure a drone morphs into, near the start location: claims
+/// the price in the treasury, picks a drone, sends it to the place, returns
+/// the building once the morph has started (only then are the minerals
+/// spent, so the claim lives until there). A building has the lowest
+/// spending priority: the army and the workers order first. Every failure
+/// is an error, see `BuildError`.
 pub async fn wait_then_morph<'game>(
     game: Game<'game>,
     unit_type: UnitType,
+    treasury: &Treasury,
     logger: &Logger,
 ) -> Result<Unit<'game>, BuildError> {
     let name = unit_type.name();
     let me = game.self_player().expect("the bot plays a match, not a replay");
 
-    // The minerals.
-    until(game, |_| me.minerals() >= POOL_MINERALS).await;
+    // The claim on the price.
+    let _claim = treasury
+        .reserve(
+            game,
+            unit_type.mineral_price(),
+            unit_type.supply_required(),
+            Priority::Build,
+        )
+        .await;
 
     // The drone.
     let builder = pick_builder(game).ok_or(BuildError::NoDrone)?;
@@ -492,27 +505,35 @@ fn has_larva(game: Game<'_>) -> bool {
     own_units(game).any(|unit| unit.unit_type() == UnitType::ZERG_LARVA)
 }
 
-/// Waits for the minerals, the supply room and a larva, then orders the
-/// depot to train one unit of the type. Returns as soon as the order is
-/// accepted: the egg grows on its own, so a stream of orders can occupy
-/// every larva without waiting for the hatches. The order being refused is
-/// an error.
+/// Waits for the treasury claim, a larva, then orders the depot to train
+/// one unit of the type. The claim has worker priority: the army morphs
+/// first when the minerals do not go around, so a worker waits for its
+/// supply while the lings take theirs. Returns once the egg is visible,
+/// the price is spent by then: a stream of orders can occupy every larva
+/// without waiting for the hatches. The order being refused is an error.
 pub async fn train_egg<'game>(
     game: Game<'game>,
     depot: Unit<'game>,
     unit_type: UnitType,
+    treasury: &Treasury,
     logger: &Logger,
 ) -> Result<(), BuildError> {
     let name = unit_type.name();
-    let me = game.self_player().expect("the bot plays a match, not a replay");
-    until(game, |_| {
-        me.minerals() >= unit_type.mineral_price()
-            && me.supply_used() + unit_type.supply_required() <= me.supply_total()
-            && has_larva(game)
-    })
-    .await;
+    let _claim = treasury
+        .reserve(
+            game,
+            unit_type.mineral_price(),
+            unit_type.supply_required(),
+            Priority::Worker,
+        )
+        .await;
+    until(game, |_| has_larva(game)).await;
     depot.train(unit_type).map_err(BuildError::Train)?;
     logger.line(game.frame_count(), &format!("{name}: ordered"));
+    until(game, |game| {
+        own_units(game).any(|unit| unit.unit_type() == UnitType::ZERG_EGG && unit.build_type() == unit_type)
+    })
+    .await;
     Ok(())
 }
 
@@ -524,10 +545,11 @@ pub async fn train<'game>(
     game: Game<'game>,
     depot: Unit<'game>,
     unit_type: UnitType,
+    treasury: &Treasury,
     logger: &Logger,
 ) -> Result<Unit<'game>, BuildError> {
     let name = unit_type.name();
-    train_egg(game, depot, unit_type, logger).await?;
+    train_egg(game, depot, unit_type, treasury, logger).await?;
     // The order lands after the latency frame, then the egg follows the
     // order.
     until(game, |game| {
