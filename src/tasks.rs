@@ -21,15 +21,21 @@ const MINERAL_DEPOT_RADIUS: i32 = 10 * 32;
 /// How far the rally sits from the army target (pixels).
 const RALLY_STANDOFF: i32 = 12 * 32;
 
-/// Close enough to the rally or the ambush point to stand and wait (pixels).
-const RALLY_TIGHT: i32 = 3 * 32;
-
 /// How close a fighter must come to the pack to decide the fight (pixels).
 const ENGAGE_REACH: i32 = 10 * 32;
 
-/// A mineral patch this close to the army target is the enemy's line -
-/// the only one worth ambushing (pixels).
-const AMBUSH_REACH: i32 = 20 * 32;
+/// The whole pack sweeps a ring of this radius around the enemy base
+/// when nothing is left in sight, this many stops to a circle. A stop
+/// the pack cannot reach gives way after a timeout.
+const SWEEP_RADIUS: i32 = 14 * 32;
+const SWEEP_POINTS: usize = 8;
+const SWEEP_TIMEOUT: i32 = 480;
+
+/// Close enough for the whole pack to count as at a sweep stop (pixels).
+const SWEEP_TIGHT: i32 = 5 * 32;
+
+/// The pack near enough to the base to sweep instead of marching (pixels).
+const SWEEP_REACH: i32 = 25 * 32;
 
 /// The ring the pack closes on around a fighter (pixels). A zealot
 /// inside it finds no gap to run for the shield battery through.
@@ -314,6 +320,8 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
     let mut slowed = false;
     let mut last_tactic = String::new();
     let mut focus: Option<i32> = None;
+    let mut sweep = 0usize;
+    let mut sweep_since = 0;
     loop {
         let target = match intel.enemy() {
             Some(enemy) => Position::new(enemy.location.x * 32 + 16, enemy.location.y * 32 + 16),
@@ -389,11 +397,21 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
                     }
                 }
             }
-            Tactic::Ambush(patch) => {
+            Tactic::Sweep => {
+                // A stop is done when the pack has it, or given up on:
+                // some ring points sit on water or a cliff.
+                let stop = sweep_waypoint(target, sweep);
+                if sight.center.distance_squared(stop) <= SWEEP_TIGHT * SWEEP_TIGHT
+                    || game.frame_count() - sweep_since > SWEEP_TIMEOUT
+                {
+                    sweep = (sweep + 1) % SWEEP_POINTS;
+                    sweep_since = game.frame_count();
+                }
+                let waypoint = sweep_waypoint(target, sweep);
                 for ling in &lings {
                     dispatched.retain(|&id| id != ling.id());
-                    if can_command(game, *ling) && ling.distance_to_position(patch.position()) > RALLY_TIGHT {
-                        let _ = ling.move_to(patch.position());
+                    if can_command(game, *ling) {
+                        let _ = ling.move_to(waypoint);
                     }
                 }
             }
@@ -420,8 +438,9 @@ enum Tactic<'game> {
     Bite(Unit<'game>),
     /// Outnumbered: group up at the rally and wait for the pairs.
     Group,
-    /// No bite in sight: wait at the mineral line for the workers.
-    Ambush(Unit<'game>),
+    /// Nothing left in sight: walk the ring around the base, together,
+    /// and find the rest of it.
+    Sweep,
     /// Nothing seen: march to the army target.
     March,
 }
@@ -508,16 +527,22 @@ fn tactic<'game>(
     if let Some(building) = nearest_to(&sight.buildings, sight.center) {
         return Tactic::Bite(building);
     }
-    let ambushes: Vec<Unit<'game>> = sight
-        .patches
-        .iter()
-        .copied()
-        .filter(|patch| patch.distance_to_position(target) <= AMBUSH_REACH)
-        .collect();
-    if let Some(patch) = nearest_to(&ambushes, sight.center) {
-        return Tactic::Ambush(patch);
+    // Nothing to bite anywhere: if the pack is at the base, it sweeps
+    // the ring around it together - the fog hides what is left, workers
+    // included.
+    if sight.center.distance_squared(target) <= SWEEP_REACH * SWEEP_REACH {
+        return Tactic::Sweep;
     }
     Tactic::March
+}
+
+/// One stop of the pack's sweep ring around the enemy base.
+fn sweep_waypoint(base: Position, index: usize) -> Position {
+    let angle = (index as f64) * std::f64::consts::TAU / SWEEP_POINTS as f64;
+    Position::new(
+        base.x + (angle.cos() * f64::from(SWEEP_RADIUS)) as i32,
+        base.y + (angle.sin() * f64::from(SWEEP_RADIUS)) as i32,
+    )
 }
 
 /// What the lings have collectively seen this frame: the enemies by kind
@@ -527,7 +552,6 @@ struct Sight<'game> {
     fighters: Vec<Unit<'game>>,
     workers: Vec<Unit<'game>>,
     buildings: Vec<Unit<'game>>,
-    patches: Vec<Unit<'game>>,
 }
 
 /// Gathers what any ling sees, each unit once.
@@ -541,7 +565,6 @@ fn pack_sight<'game>(game: Game<'game>, lings: &[Unit<'game>]) -> Sight<'game> {
         fighters: Vec::new(),
         workers: Vec::new(),
         buildings: Vec::new(),
-        patches: Vec::new(),
     };
     let mut seen: Vec<i32> = Vec::new();
     for ling in lings {
@@ -550,14 +573,11 @@ fn pack_sight<'game>(game: Game<'game>, lings: &[Unit<'game>]) -> Sight<'game> {
                 continue;
             }
             seen.push(unit.id());
-            let unit_type = unit.unit_type();
-            if unit_type.is_mineral_field() {
-                sight.patches.push(unit);
-            } else if !unit.player().is_enemy(me) {
-                // A bystander: critters, allied or neutral units.
-            } else if unit_type.is_worker() {
+            if !unit.player().is_enemy(me) {
+                // A bystander: critters, mineral fields, neutral units.
+            } else if unit.unit_type().is_worker() {
                 sight.workers.push(unit);
-            } else if unit_type.is_building() {
+            } else if unit.unit_type().is_building() {
                 sight.buildings.push(unit);
             } else if is_fighter(&unit) {
                 sight.fighters.push(unit);
@@ -577,10 +597,7 @@ fn tactic_label(tactic: &Tactic<'_>) -> String {
     match tactic {
         Tactic::Bite(enemy) => format!("bite {} #{}", enemy.unit_type().name(), enemy.id()),
         Tactic::Group => String::from("group up at the rally"),
-        Tactic::Ambush(patch) => {
-            let tile = patch.tile_position();
-            format!("ambush the minerals at {},{}", tile.x, tile.y)
-        }
+        Tactic::Sweep => String::from("sweep the base for the rest"),
         Tactic::March => String::from("march"),
     }
 }
