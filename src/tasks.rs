@@ -1,7 +1,7 @@
 //! The strategy as async tasks. A task sees the game through `Game` and
 //! owned queries only, see the plan's frame rule.
 
-use std::{fmt, rc::Rc};
+use std::{collections::HashMap, fmt, rc::Rc};
 
 use bwapi::{Error, Game, Position, TilePosition, Unit, UnitQuery, UnitType};
 
@@ -24,15 +24,14 @@ const RALLY_STANDOFF: i32 = 12 * 32;
 /// How close a fighter must come to the pack to decide the fight (pixels).
 const ENGAGE_REACH: i32 = 10 * 32;
 
-/// The whole pack sweeps a ring of this radius around the enemy base
-/// when nothing is left in sight, this many stops to a circle. A stop
-/// the pack cannot reach gives way after a timeout.
-const SWEEP_RADIUS: i32 = 14 * 32;
-const SWEEP_POINTS: usize = 8;
-const SWEEP_TIMEOUT: i32 = 480;
-
-/// Close enough for the whole pack to count as at a sweep stop (pixels).
-const SWEEP_TIGHT: i32 = 5 * 32;
+/// When nothing is left in sight, every ling sweeps the enemy base square
+/// on its own: five stops to a row, rows a stride apart, each ling
+/// starting from its own stop and rotating through the grid. An idle ling
+/// walks to its next stop - reached or given up on, either way it moves.
+const SWEEP_SPAN: i32 = 16 * 32;
+const SWEEP_STEP: i32 = 8 * 32;
+const SWEEP_COLS: usize = 5;
+const SWEEP_POINTS: usize = 25;
 
 /// The pack near enough to the base to sweep instead of marching (pixels).
 const SWEEP_REACH: i32 = 25 * 32;
@@ -53,9 +52,9 @@ const GROUP_ODDS: usize = 2;
 /// frequent orders, and even accepted ones cancel attack swings.
 const COMMAND_INTERVAL: i32 = 12;
 
-/// Game speed once the lings engage: the whole build-up and the march run
-/// at the fastest speed, the fight itself is watchable.
-const ENGAGE_SPEED: i32 = 1;
+/// Game speed once the lings engage. Zero for now: the whole match runs
+/// at the fastest speed, the slowdown is disabled.
+const ENGAGE_SPEED: i32 = 0;
 
 /// Logs a line now and then: proof that the reactor ticks.
 pub async fn heartbeat<'game>(game: Game<'game>, logger: Rc<Logger>) {
@@ -320,8 +319,7 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
     let mut slowed = false;
     let mut last_tactic = String::new();
     let mut focus: Option<i32> = None;
-    let mut sweep = 0usize;
-    let mut sweep_since = 0;
+    let mut sweep_at: HashMap<i32, usize> = HashMap::new();
     loop {
         let target = match intel.enemy() {
             Some(enemy) => Position::new(enemy.location.x * 32 + 16, enemy.location.y * 32 + 16),
@@ -398,21 +396,21 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
                 }
             }
             Tactic::Sweep => {
-                // A stop is done when the pack has it, or given up on:
-                // some ring points sit on water or a cliff.
-                let stop = sweep_waypoint(target, sweep);
-                if sight.center.distance_squared(stop) <= SWEEP_TIGHT * SWEEP_TIGHT
-                    || game.frame_count() - sweep_since > SWEEP_TIMEOUT
-                {
-                    sweep = (sweep + 1) % SWEEP_POINTS;
-                    sweep_since = game.frame_count();
-                }
-                let waypoint = sweep_waypoint(target, sweep);
+                // Every ling walks its own stops through the grid, one
+                // stride at a time. An idle ling has finished its stop -
+                // reached it or given up on it, water and cliffs count
+                // too - so it takes the next one.
                 for ling in &lings {
                     dispatched.retain(|&id| id != ling.id());
-                    if can_command(game, *ling) {
-                        let _ = ling.move_to(waypoint);
+                    if !is_idle_now(game, *ling) {
+                        continue;
                     }
+                    let next = match sweep_at.get(&ling.id()) {
+                        Some(at) => (*at + 1) % SWEEP_POINTS,
+                        None => ling.id() as usize % SWEEP_POINTS,
+                    };
+                    sweep_at.insert(ling.id(), next);
+                    let _ = ling.move_to(sweep_waypoint(target, next));
                 }
             }
             Tactic::March => {
@@ -536,12 +534,16 @@ fn tactic<'game>(
     Tactic::March
 }
 
-/// One stop of the pack's sweep ring around the enemy base.
+/// One stop of the pack's zigzag sweep over the enemy base square. The
+/// rows run back and forth, so the pack snakes across the base and its
+/// sight covers every tile of the square.
 fn sweep_waypoint(base: Position, index: usize) -> Position {
-    let angle = (index as f64) * std::f64::consts::TAU / SWEEP_POINTS as f64;
+    let row = index / SWEEP_COLS;
+    let col = index % SWEEP_COLS;
+    let col = if row % 2 == 1 { SWEEP_COLS - 1 - col } else { col };
     Position::new(
-        base.x + (angle.cos() * f64::from(SWEEP_RADIUS)) as i32,
-        base.y + (angle.sin() * f64::from(SWEEP_RADIUS)) as i32,
+        base.x - SWEEP_SPAN + (col as i32) * SWEEP_STEP,
+        base.y - SWEEP_SPAN + (row as i32) * SWEEP_STEP,
     )
 }
 
@@ -602,8 +604,7 @@ fn tactic_label(tactic: &Tactic<'_>) -> String {
     }
 }
 
-/// Slows the game down once, at the first bite of the match: everything
-/// before that runs at the fastest speed.
+/// Sets the game speed once, at the first bite of the match.
 fn slow_at_first_blood(game: Game<'_>, slowed: &mut bool, logger: &Logger) {
     if *slowed {
         return;
