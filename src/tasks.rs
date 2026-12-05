@@ -48,9 +48,19 @@ const BATTERY_REACH: i32 = 8 * 32;
 const SCOUT_PACK: usize = 6;
 
 /// The sweep scout walks a ring of this radius around the enemy base,
-/// this many stops to a full circle.
+/// this many stops to a full circle. A stop it cannot reach (water, a
+/// cliff) gives way after this many frames.
 const SWEEP_RADIUS: i32 = 14 * 32;
 const SWEEP_POINTS: usize = 8;
+const SWEEP_TIMEOUT: i32 = 240;
+
+/// The ring the pack closes on around a fighter (pixels). A zealot
+/// inside it finds no gap to run for the shield battery through.
+const SURROUND_RADIUS: i32 = 48;
+
+/// The golden angle: spreads the lings' bearings evenly around the
+/// fighter, stable per ling id while the target runs.
+const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653;
 
 /// A zealot is worth about two lings: the pack bites when it outnumbers
 /// the nearby fighters this many times over.
@@ -63,10 +73,6 @@ const COMMAND_INTERVAL: i32 = 12;
 /// Game speed once the lings engage: the whole build-up and the march run
 /// at the fastest speed, the fight itself is watchable.
 const ENGAGE_SPEED: i32 = 1;
-
-/// How long after the last probe sighting the raid keeps hunting workers
-/// before it turns on the buildings (frames).
-const PROBE_PATIENCE: i32 = 600;
 
 /// Logs a line now and then: proof that the reactor ticks.
 pub async fn heartbeat<'game>(game: Game<'game>, logger: Rc<Logger>) {
@@ -329,12 +335,11 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
     let mut sent_to: Option<Position> = None;
     let mut dispatched: Vec<i32> = Vec::new();
     let mut slowed = false;
-    let mut last_probes = 0;
-    let mut probes_ever_seen = false;
     let mut last_tactic = String::new();
     let mut focus: Option<i32> = None;
     let mut scout: Option<i32> = None;
     let mut sweep = 0usize;
+    let mut sweep_since = 0;
     loop {
         let target = match intel.enemy() {
             Some(enemy) => Position::new(enemy.location.x * 32 + 16, enemy.location.y * 32 + 16),
@@ -362,19 +367,11 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
             );
             sent_to = Some(target);
         }
-        // The raid is on while any ling sees a worker, and before the
-        // first sighting it is on too: a base almost surely has its
-        // workers. Once they have been seen and none has been for a
-        // while, they are dead or gone and the buildings are fair game.
+        // What the pack sees decides the frame. The scout fights nothing:
+        // the odds are counted over the lings that actually bite.
         let sight = pack_sight(game, &lings);
-        let hunt_probes = if !sight.workers.is_empty() {
-            last_probes = game.frame_count();
-            probes_ever_seen = true;
-            true
-        } else {
-            !probes_ever_seen || game.frame_count() - last_probes <= PROBE_PATIENCE
-        };
-        let next = tactic(game, &lings, &sight, hunt_probes, focus, target);
+        let fighting: Vec<Unit<'_>> = lings.iter().copied().filter(|ling| Some(ling.id()) != scout).collect();
+        let next = tactic(game, &fighting, &sight, focus, target);
         focus = match &next {
             Tactic::Bite(enemy) => Some(enemy.id()),
             Tactic::Split { worker, .. } => Some(worker.id()),
@@ -395,7 +392,21 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
                         continue;
                     }
                     dispatched.retain(|&id| id != ling.id());
-                    if ling.order_target() != Some(enemy) && can_command(game, *ling) {
+                    if ling.order_target() == Some(enemy) || !can_command(game, *ling) {
+                        continue;
+                    }
+                    // A fighter gets surrounded first: each ling takes its
+                    // own bearing around it, and bites once the ring has
+                    // it. Anything else - a worker, a building - is bitten
+                    // directly.
+                    if is_fighter(&enemy) && ling.distance_to_unit(enemy) > SURROUND_RADIUS {
+                        let angle = ling.id() as f64 * GOLDEN_ANGLE;
+                        let bearing = Position::new(
+                            enemy.position().x + (angle.cos() * f64::from(SURROUND_RADIUS)) as i32,
+                            enemy.position().y + (angle.sin() * f64::from(SURROUND_RADIUS)) as i32,
+                        );
+                        let _ = ling.move_to(bearing);
+                    } else {
                         slow_at_first_blood(game, &mut slowed, &logger);
                         let _ = ling.attack_unit(enemy);
                     }
@@ -501,8 +512,12 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
             && let Some(ling) = lings.iter().find(|ling| ling.id() == id)
             && can_command(game, *ling)
         {
-            if ling.distance_to_position(sweep_waypoint(target, sweep)) <= RALLY_TIGHT {
+            // A stop is done when reached, or given up on when nothing
+            // comes of it: some ring points sit on water or a cliff.
+            let waypoint = sweep_waypoint(target, sweep);
+            if ling.distance_to_position(waypoint) <= RALLY_TIGHT || game.frame_count() - sweep_since > SWEEP_TIMEOUT {
                 sweep = (sweep + 1) % SWEEP_POINTS;
+                sweep_since = game.frame_count();
             }
             let _ = ling.move_to(sweep_waypoint(target, sweep));
         }
@@ -539,16 +554,16 @@ enum Tactic<'game> {
 /// fighters first - a zealot worth about two lings, a chewed building
 /// waits. Only when the pack cannot win the fight does it split: the
 /// most beaten ling drags the fighters around, the rest raid. No fighter
-/// near: the gateways, then the workers, then - once the raid is over -
-/// the other buildings. Nothing to bite: the enemy's mineral line while
-/// the workers may still live, else the march. The pack stays on the
-/// enemy it is already biting until that one dies: switching mid-fight
-/// splits the bites.
+/// near: every gateway in sight dies before anything else - it falls
+/// fast and stops the zealots - then the workers, then the rest of the
+/// buildings, no standing around: a fleeing worker returns into sight on
+/// its own, a chewed building never runs. The pack stays on the enemy it
+/// is already biting until that one dies: switching mid-fight splits
+/// the bites.
 fn tactic<'game>(
     game: Game<'game>,
     lings: &[Unit<'game>],
     sight: &Sight<'game>,
-    hunt_probes: bool,
     focus: Option<i32>,
     target: Position,
 ) -> Tactic<'game> {
@@ -575,23 +590,21 @@ fn tactic<'game>(
             building.unit_type() == UnitType::PROTOSS_SHIELD_BATTERY
                 && building.distance_to_unit(fighter) <= BATTERY_REACH
         });
-        let worker = sight
-            .workers
-            .iter()
-            .copied()
-            .find(|worker| Some(worker.id()) == focus)
-            .or_else(|| nearest_to(&sight.workers, sight.center));
-        if hunt_probes
-            && worker.is_some()
-            && (near >= 2 || at_battery)
-            && let Some(worker) = worker
-        {
-            let decoy = lings
+        if near >= 2 || at_battery {
+            let worker = sight
+                .workers
                 .iter()
                 .copied()
-                .min_by_key(|ling| ling.hit_points())
-                .expect("unreachable: the pack is not empty");
-            return Tactic::Split { decoy, worker };
+                .find(|worker| Some(worker.id()) == focus)
+                .or_else(|| nearest_to(&sight.workers, sight.center));
+            if let Some(worker) = worker {
+                let decoy = lings
+                    .iter()
+                    .copied()
+                    .min_by_key(|ling| ling.hit_points())
+                    .expect("unreachable: the pack is not empty");
+                return Tactic::Split { decoy, worker };
+            }
         }
         return Tactic::Group;
     }
@@ -615,7 +628,7 @@ fn tactic<'game>(
     {
         return Tactic::Bite(worker);
     }
-    if !hunt_probes && let Some(building) = nearest_to(&sight.buildings, sight.center) {
+    if let Some(building) = nearest_to(&sight.buildings, sight.center) {
         return Tactic::Bite(building);
     }
     let ambushes: Vec<Unit<'game>> = sight
