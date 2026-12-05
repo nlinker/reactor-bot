@@ -31,6 +31,18 @@ const ENGAGE_REACH: i32 = 10 * 32;
 /// the only one worth ambushing (pixels).
 const AMBUSH_REACH: i32 = 20 * 32;
 
+/// One stride of the decoy's run or the pack's rally pull (pixels).
+const STRIDE: i32 = 8 * 32;
+
+/// The decoy stays inside this band around the fighters: too far and
+/// they give up the chase (pixels).
+const DECOY_NEAR: i32 = 4 * 32;
+const DECOY_FAR: i32 = 12 * 32;
+
+/// A fighter this close to a shield battery heals faster than it dies -
+/// no duel there (pixels).
+const BATTERY_REACH: i32 = 8 * 32;
+
 /// A zealot is worth about two lings: the pack bites when it outnumbers
 /// the nearby fighters this many times over.
 const GROUP_ODDS: usize = 2;
@@ -354,6 +366,7 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
         let next = tactic(game, &lings, &sight, hunt_probes, focus, target);
         focus = match &next {
             Tactic::Bite(enemy) => Some(enemy.id()),
+            Tactic::Split { worker, .. } => Some(worker.id()),
             _ => None,
         };
         let label = tactic_label(&next);
@@ -374,8 +387,39 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
                     }
                 }
             }
+            Tactic::Split { decoy, worker } => {
+                for ling in &lings {
+                    if ling.id() == decoy.id() {
+                        // The decoy runs from the fighters but stays in
+                        // their face, so they keep chasing it and not the
+                        // pack.
+                        if can_command(game, *ling)
+                            && let Some(fighter) = nearest_to(&sight.fighters, decoy.position())
+                        {
+                            let dist = decoy.distance_to_unit(fighter);
+                            let kite = if dist > DECOY_FAR {
+                                // They gave up: come back into their face.
+                                Some(stride(decoy.position(), fighter.position(), STRIDE))
+                            } else if dist < DECOY_NEAR {
+                                // They closed in: run.
+                                Some(stride(fighter.position(), decoy.position(), dist + STRIDE))
+                            } else {
+                                // In the band: let the run play out.
+                                None
+                            };
+                            if let Some(kite) = kite {
+                                let _ = ling.move_to(kite);
+                            }
+                        }
+                    } else if ling.order_target() != Some(worker) && can_command(game, *ling) {
+                        dispatched.retain(|&id| id != ling.id());
+                        slow_at_first_blood(game, &mut slowed, &logger);
+                        let _ = ling.attack_unit(worker);
+                    }
+                }
+            }
             Tactic::Group => {
-                let rally = pull_back(target, home);
+                let rally = stride(target, home, RALLY_STANDOFF);
                 for ling in &lings {
                     dispatched.retain(|&id| id != ling.id());
                     if can_command(game, *ling) {
@@ -412,6 +456,9 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
 enum Tactic<'game> {
     /// The whole pack focus-fires this enemy.
     Bite(Unit<'game>),
+    /// Two fighters or more: the most beaten ling drags them around as a
+    /// decoy, the rest raid this worker.
+    Split { decoy: Unit<'game>, worker: Unit<'game> },
     /// Outnumbered: group up at the rally and wait for the pairs.
     Group,
     /// No bite in sight: wait at the mineral line for the workers.
@@ -448,6 +495,29 @@ fn tactic<'game>(
             .find(|fighter| Some(fighter.id()) == focus && fighter.distance_to_position(sight.center) <= ENGAGE_REACH)
             .or_else(|| nearest_to(&sight.fighters, sight.center))
             .expect("unreachable: near counts one");
+        let worker = sight
+            .workers
+            .iter()
+            .copied()
+            .find(|worker| Some(worker.id()) == focus)
+            .or_else(|| nearest_to(&sight.workers, sight.center));
+        // Two fighters or more, or one parked at a shield battery: no
+        // duel. The most beaten ling drags them around, the pack raids.
+        let at_battery = sight.buildings.iter().any(|building| {
+            building.unit_type() == UnitType::PROTOSS_SHIELD_BATTERY
+                && building.distance_to_unit(fighter) <= BATTERY_REACH
+        });
+        if hunt_probes
+            && (near >= 2 || at_battery)
+            && let Some(worker) = worker
+        {
+            let decoy = lings
+                .iter()
+                .copied()
+                .min_by_key(|ling| ling.hit_points())
+                .expect("unreachable: the pack is not empty");
+            return Tactic::Split { decoy, worker };
+        }
         if lings.len() >= GROUP_ODDS * near || production_done(game) {
             return Tactic::Bite(fighter);
         }
@@ -533,6 +603,13 @@ fn nearest_to<'game>(units: &[Unit<'game>], from: Position) -> Option<Unit<'game
 fn tactic_label(tactic: &Tactic<'_>) -> String {
     match tactic {
         Tactic::Bite(enemy) => format!("bite {} #{}", enemy.unit_type().name(), enemy.id()),
+        Tactic::Split { decoy, worker } => {
+            format!(
+                "split: decoy #{} drags the fighters, raid worker #{}",
+                decoy.id(),
+                worker.id()
+            )
+        }
         Tactic::Group => String::from("group up at the rally"),
         Tactic::Ambush(patch) => {
             let tile = patch.tile_position();
@@ -577,17 +654,17 @@ fn production_done(game: Game<'_>) -> bool {
     !own_units(game).any(|unit| matches!(unit.unit_type(), UnitType::ZERG_LARVA | UnitType::ZERG_EGG))
 }
 
-/// The rally: the army target pulled a standoff toward our base, so the
-/// pairs gather out of the enemy's reach and push together.
-fn pull_back(target: Position, home: Position) -> Position {
-    let dx = f64::from(home.x - target.x);
-    let dy = f64::from(home.y - target.y);
+/// One stride from `from` toward `to`, landing on `to` when it is nearer
+/// than the stride itself.
+fn stride(from: Position, to: Position, step: i32) -> Position {
+    let dx = f64::from(to.x - from.x);
+    let dy = f64::from(to.y - from.y);
     let dist = dx.hypot(dy);
-    if dist <= f64::from(RALLY_STANDOFF) {
-        return home;
+    if dist <= f64::from(step) {
+        return to;
     }
-    let k = f64::from(RALLY_STANDOFF) / dist;
-    Position::new(target.x + (dx * k) as i32, target.y + (dy * k) as i32)
+    let k = f64::from(step) / dist;
+    Position::new(from.x + (dx * k) as i32, from.y + (dy * k) as i32)
 }
 
 /// The enemy start location for the ground scout: not ours and not the
