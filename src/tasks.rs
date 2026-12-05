@@ -143,12 +143,11 @@ pub async fn morph_larva<'game>(
 /// pile up, one larva becomes an overlord instead - it makes room, and the
 /// lings continue after it. One overlord in flight at a time. The larvae
 /// are morphed explicitly - the hatchery-wide `train` routes same-frame
-/// orders to the same first larva - and the ids of the ordered ones are
-/// remembered: the morph lands after the latency frame, the fresh larva
-/// query would find the same one again.
+/// orders to the same first larva - and one morph at a time: the call
+/// returns only once it has landed, so the same larva never comes up
+/// twice.
 pub async fn lings<'game>(game: Game<'game>, treasury: Treasury, logger: Rc<Logger>) {
     let me = game.self_player().expect("the bot plays a match, not a replay");
-    let mut morphing: Vec<i32> = Vec::new();
     loop {
         let capped = me.supply_used() + 2 > me.supply_total();
         let overlord_pending = own_units(game)
@@ -163,16 +162,12 @@ pub async fn lings<'game>(game: Game<'game>, treasury: Treasury, logger: Rc<Logg
         } else {
             UnitType::ZERG_OVERLORD
         };
-        let Some(larva) =
-            own_units(game).find(|unit| unit.unit_type() == UnitType::ZERG_LARVA && !morphing.contains(&unit.id()))
-        else {
+        let Some(larva) = own_units(game).find(|unit| unit.unit_type() == UnitType::ZERG_LARVA) else {
             next_frame().await;
             continue;
         };
-        morphing.push(larva.id());
         if morph_larva(game, &treasury, larva, unit_type, &logger).await.is_err() {
             // The order was refused, the larva gets another chance later.
-            morphing.retain(|&id| id != larva.id());
             next_frame().await;
         }
     }
@@ -243,7 +238,7 @@ pub async fn recon<'game>(
         log.line(game.frame_count(), "recon: no second start location to check");
         return Ok(());
     };
-    let target = Position::new(tile.x * 32 + 16, tile.y * 32 + 16);
+    let target = start_center(tile);
     trip_and_report(game, drone, target, tile, home, &log, "recon", intel).await?;
     // Back from the trip, the drone goes to work: it keeps the patch on
     // its own from the first gather on.
@@ -327,9 +322,9 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
     let mut sweep_order: Option<Vec<Position>> = None;
     loop {
         let target = match intel.enemy() {
-            Some(enemy) => Position::new(enemy.location.x * 32 + 16, enemy.location.y * 32 + 16),
+            Some(enemy) => start_center(enemy.location),
             None => match intel.deduced_enemy(mine, &game.start_locations()) {
-                Some(tile) => Position::new(tile.x * 32 + 16, tile.y * 32 + 16),
+                Some(tile) => start_center(tile),
                 None => {
                     // Nothing known yet: the pack runs the diagonal,
                     // through the map center toward the farthest start
@@ -347,8 +342,8 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
                     unchecked
                         .iter()
                         .copied()
-                        .max_by_key(|tile| home.distance_squared(Position::new(tile.x * 32 + 16, tile.y * 32 + 16)))
-                        .map(|tile| Position::new(tile.x * 32 + 16, tile.y * 32 + 16))
+                        .max_by_key(|tile| home.distance_squared(start_center(*tile)))
+                        .map(start_center)
                         .unwrap_or(center)
                 }
             },
@@ -555,58 +550,22 @@ fn tactic<'game>(
     }
     // The hypothesis of the match: with the zealots dead, the gateway
     // goes next - no gateway, no new zealots, and the workers can wait.
-    // The pack stays on one gateway until it dies: the pack spreads
-    // around a base, and a centroid-picked nearest would flip between
-    // two gateways forever.
-    let gateways: Vec<Unit<'game>> = sight
-        .buildings
-        .iter()
-        .copied()
-        .filter(|building| building.unit_type() == UnitType::PROTOSS_GATEWAY)
-        .collect();
-    let gateway = gateways
-        .iter()
-        .copied()
-        .find(|gateway| Some(gateway.id()) == focus)
-        .or_else(|| nearest_to(&gateways, sight.center));
-    if let Some(gateway) = gateway {
-        return Tactic::Bite(gateway);
-    }
-    if let Some(worker) = sight
-        .workers
-        .iter()
-        .copied()
-        .find(|worker| Some(worker.id()) == focus)
-        .or_else(|| nearest_to(&sight.workers, sight.center))
-    {
-        return Tactic::Bite(worker);
-    }
     // With the gateways and the workers gone, the base itself: the
     // resource depot first - it trains the workers - then the pylons -
-    // they hold the rest up - then whatever is left. The focus applies
-    // here too: one building at a time dies, none flip-flops.
-    let sticky = |list: &[Unit<'game>]| {
-        list.iter()
-            .copied()
-            .find(|unit| Some(unit.id()) == focus)
-            .or_else(|| nearest_to(list, sight.center))
-    };
-    let depots: Vec<Unit<'game>> = sight
-        .buildings
-        .iter()
-        .copied()
-        .filter(|building| building.unit_type().is_resource_depot())
-        .collect();
-    if let Some(depot) = sticky(&depots) {
+    // they hold the rest up - then whatever is left. Every pick is
+    // sticky: the pack stays on one enemy until it dies, a
+    // centroid-picked nearest would flip between two of them forever.
+    let sticky = |list: &[Unit<'game>]| sticky(list, focus, sight.center);
+    if let Some(gateway) = sticky(&wanted(sight, |unit_type| unit_type == UnitType::PROTOSS_GATEWAY)) {
+        return Tactic::Bite(gateway);
+    }
+    if let Some(worker) = sticky(&sight.workers) {
+        return Tactic::Bite(worker);
+    }
+    if let Some(depot) = sticky(&wanted(sight, |unit_type| unit_type.is_resource_depot())) {
         return Tactic::Bite(depot);
     }
-    let pylons: Vec<Unit<'game>> = sight
-        .buildings
-        .iter()
-        .copied()
-        .filter(|building| building.unit_type() == UnitType::PROTOSS_PYLON)
-        .collect();
-    if let Some(pylon) = sticky(&pylons) {
+    if let Some(pylon) = sticky(&wanted(sight, |unit_type| unit_type == UnitType::PROTOSS_PYLON)) {
         return Tactic::Bite(pylon);
     }
     if let Some(building) = sticky(&sight.buildings) {
@@ -696,9 +655,34 @@ fn pack_sight<'game>(game: Game<'game>, lings: &[Unit<'game>]) -> Sight<'game> {
     sight
 }
 
+/// The center of a start location tile: the tile center in pixels.
+fn start_center(tile: TilePosition) -> Position {
+    Position::new(tile.x * 32 + 16, tile.y * 32 + 16)
+}
+
 /// The unit of the list nearest to the reference point.
 fn nearest_to<'game>(units: &[Unit<'game>], from: Position) -> Option<Unit<'game>> {
     units.iter().copied().min_by_key(|unit| unit.distance_to_position(from))
+}
+
+/// The pack's pick from a list: the enemy it is already biting, else the
+/// nearest to the reference point. One enemy at a time dies.
+fn sticky<'game>(units: &[Unit<'game>], focus: Option<i32>, from: Position) -> Option<Unit<'game>> {
+    units
+        .iter()
+        .copied()
+        .find(|unit| Some(unit.id()) == focus)
+        .or_else(|| nearest_to(units, from))
+}
+
+/// The sighted buildings of the wanted kinds.
+fn wanted<'game>(sight: &Sight<'game>, keep: impl Fn(UnitType) -> bool) -> Vec<Unit<'game>> {
+    sight
+        .buildings
+        .iter()
+        .copied()
+        .filter(|building| keep(building.unit_type()))
+        .collect()
 }
 
 /// One log line per switch: what the pack went for.
@@ -752,7 +736,7 @@ fn ground_scout_target(game: Game<'_>) -> Option<TilePosition> {
     if others.len() < 2 {
         return None;
     }
-    others.sort_by_key(|tile| home.distance_squared(Position::new(tile.x * 32 + 16, tile.y * 32 + 16)));
+    others.sort_by_key(|tile| home.distance_squared(start_center(*tile)));
     Some(others[1])
 }
 
@@ -776,11 +760,7 @@ fn start_location_in_sight<'game>(game: Game<'game>, unit: Unit<'game>) -> Optio
         .iter()
         .copied()
         .filter(|tile| *tile != mine)
-        .find(|tile| {
-            unit.position()
-                .distance_squared(Position::new(tile.x * 32 + 16, tile.y * 32 + 16))
-                <= sight * sight
-        })
+        .find(|tile| unit.position().distance_squared(start_center(*tile)) <= sight * sight)
 }
 
 /// Orders the unit to move and awaits the whole trip. The order being
@@ -972,12 +952,8 @@ pub async fn train<'game>(
 ) -> Result<Unit<'game>, BuildError> {
     let name = unit_type.name();
     train_egg(game, depot, unit_type, treasury, logger).await?;
-    // The order lands after the latency frame, then the egg follows the
-    // order.
-    until(game, |game| {
-        own_units(game).any(|unit| unit.unit_type() == UnitType::ZERG_EGG && unit.build_type() == unit_type)
-    })
-    .await;
+    // `train_egg` returns once the egg is visible, so the same-frame
+    // query finds it right away.
     let egg_id = own_units(game)
         .find(|unit| unit.unit_type() == UnitType::ZERG_EGG && unit.build_type() == unit_type)
         .expect("unreachable: the same-frame query just found this egg")
@@ -1038,7 +1014,7 @@ fn sight_point(game: Game<'_>, from: Position) -> (Position, TilePosition) {
         .start_locations()
         .iter()
         .filter(|tile| **tile != me.start_location())
-        .map(|tile| Position::new(tile.x * 32 + 16, tile.y * 32 + 16))
+        .map(|tile| start_center(*tile))
         .min_by_key(|cand| from.distance_squared(*cand))
         .expect("a start location besides our own");
     let dx = f64::from(from.x - nearest.x);
