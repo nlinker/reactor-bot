@@ -32,7 +32,7 @@ medium maps (e.g. Andromeda or Jade).
       storm.dll
       StarCraft.exe
       ...
-    bwheadless.exe     (launcher)      
+    bwheadless.exe     (launcher, from https://github.com/tscmoo/bwheadless)      
   ```
 - (Optional) nightly rustfmt only, for `cargo +nightly fmt --all`:
   `rustup toolchain install nightly`

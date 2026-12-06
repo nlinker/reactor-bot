@@ -19,3 +19,6 @@ rustc-ice-*.txt
 .idea/
 tmp/
 /bw_stuff/scbw/
+/bw_stuff/bwapi-data/ai/reactor-bot.dll
+/bw_stuff/bwapi-data/reactor-bot.log
+/bw_stuff/bwapi-data/reactor-bot-units.log
