@@ -832,7 +832,7 @@ impl fmt::Display for BuildError {
 }
 
 /// Waits for an own unit of the type and hands it over.
-pub async fn wait_for<'game>(game: Game<'game>, unit_type: UnitType) -> Unit<'game> {
+pub async fn select_unit<'game>(game: Game<'game>, unit_type: UnitType) -> Unit<'game> {
     until(game, |game| own_unit(game, unit_type).is_some()).await;
     own_unit(game, unit_type).expect("unreachable: the same-frame query just found this unit")
 }
@@ -968,7 +968,7 @@ pub async fn train<'game>(
 
 /// A drone to build with: completed and not morphing, the one nearest to
 /// the start location. Pulled off mining if need be.
-fn pick_builder<'game>(game: Game<'game>) -> Option<Unit<'game>> {
+fn pick_builder(game: Game) -> Option<Unit> {
     let me = game.self_player().expect("the bot plays a match, not a replay");
     let start = me.start_location();
     let home = Position::new(start.x * 32, start.y * 32);
@@ -978,7 +978,7 @@ fn pick_builder<'game>(game: Game<'game>) -> Option<Unit<'game>> {
 }
 
 /// The first own unit of the type, a building under construction included.
-fn own_unit<'game>(game: Game<'game>, unit_type: UnitType) -> Option<Unit<'game>> {
+fn own_unit(game: Game, unit_type: UnitType) -> Option<Unit> {
     own_units(game).find(|unit| unit.unit_type() == unit_type)
 }
 
@@ -1063,7 +1063,7 @@ fn patches_by_depot<'game>(game: Game<'game>) -> Vec<Unit<'game>> {
 }
 
 /// Every unit of the map in one owned query: the radius covers the map.
-fn all_units<'game>(game: Game<'game>) -> UnitQuery<'game> {
+fn all_units(game: Game) -> UnitQuery {
     let (width, height) = (game.map_width(), game.map_height());
     game.units_in_radius(Position::new(width * 16, height * 16), width.max(height) * 32)
 }

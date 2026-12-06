@@ -8,7 +8,7 @@ use crate::{
     intel::Intel,
     log::Logger,
     reactor::{Spawner, until},
-    tasks::{BuildError, attack, lings, recon, scout, send_drones_to_mine, train, wait_for, wait_then_morph},
+    tasks::{BuildError, attack, lings, recon, scout, select_unit, send_drones_to_mine, train, wait_then_morph},
     treasury::Treasury,
 };
 
@@ -32,8 +32,8 @@ pub async fn strategy<'game>(
 
     // The overlord scouts the nearest enemy start location and turns back
     // at the first enemy seen.
-    let overlord = wait_for(game, UnitType::ZERG_OVERLORD).await;
-    spawner.spawn_logged(
+    let overlord = select_unit(game, UnitType::ZERG_OVERLORD).await;
+    spawner.spawn_with_log(
         game,
         log.clone(),
         "scout",
@@ -45,12 +45,11 @@ pub async fn strategy<'game>(
     let pool = wait_then_morph(game, UnitType::ZERG_SPAWNING_POOL, &treasury, &logger).await?;
 
     // One more drone: it is trained while the pool is still building, so
-    // the scout flies long before the enemy rush arrives. Drones hatch
-    // from the hatchery, the pool cannot train. The train waits for a
-    // larva and the minerals on its own.
-    let hatchery = wait_for(game, UnitType::ZERG_HATCHERY).await;
+    // the scout flies long before the enemy rush arrives. The train waits
+    // for a larva and the minerals on its own.
+    let hatchery = select_unit(game, UnitType::ZERG_HATCHERY).await;
     let drone = train(game, hatchery, UnitType::ZERG_DRONE, &treasury, &logger).await?;
-    spawner.spawn_logged(
+    spawner.spawn_with_log(
         game,
         log.clone(),
         "recon",

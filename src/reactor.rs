@@ -40,7 +40,7 @@ impl<'game> Spawner<'game> {
 
     /// Adds a task that ends with `Result`: an `Err` goes to the log as
     /// `{name}: {error}`, `Ok` passes silently.
-    pub fn spawn_logged<E: fmt::Display>(
+    pub fn spawn_with_log<E: fmt::Display>(
         &self,
         game: Game<'game>,
         logger: Rc<Logger>,
