@@ -43,6 +43,11 @@ fn run() -> Result<(), String> {
     fs::copy(&dll, &bot).map_err(|e| format!("cannot copy {} to {}: {e}", dll.display(), bot.display()))?;
     println!("bot: {} -> {}", dll.display(), bot.display());
 
+    // BWAPI resolves the `map=` line against the StarCraft.exe directory
+    // (`AutoMenuManager::interceptFindFirstFile`), not against the working
+    // directory, so the maps must exist under the game's own `maps`.
+    sync_maps(&bundle, &scbw)?;
+
     println!();
     run_game(&scbw, &bundle)
 }
@@ -100,6 +105,50 @@ fn scbw_dir() -> Result<PathBuf, String> {
         return Ok(PathBuf::from(dir));
     }
     Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join(DEFAULT_SCBW))
+}
+
+/// Copies the bundled maps into the game's `maps` tree. Only new files
+/// are copied: the game tree keeps what it already has.
+fn sync_maps(bundle: &Path, scbw: &Path) -> Result<(), String> {
+    let src = bundle.join("maps");
+    let dst = scbw.join("maps");
+    if !src.is_dir() {
+        return Err(format!("bundled maps not found: {}", src.display()));
+    }
+    let (copied, skipped) = copy_tree(&src, &dst)?;
+    println!("maps: {copied} copied, {skipped} already present");
+    Ok(())
+}
+
+/// Recursively copies new files from `src` into `dst`, reporting the
+/// counts of copied and already-present files.
+fn copy_tree(src: &Path, dst: &Path) -> Result<(usize, usize), String> {
+    fn io_context<T>(result: std::io::Result<T>, path: &Path) -> Result<T, String> {
+        result.map_err(|e| format!("{}: {e}", path.display()))
+    }
+    io_context(fs::create_dir_all(dst), dst)?;
+    let mut copied = 0;
+    let mut skipped = 0;
+    for entry in io_context(fs::read_dir(src), src)? {
+        let entry = io_context(entry, src)?;
+        let source = entry.path();
+        let target = dst.join(entry.file_name());
+        let kind = io_context(entry.file_type(), &source)?;
+        if kind.is_dir() {
+            let (c, s) = copy_tree(&source, &target)?;
+            copied += c;
+            skipped += s;
+        } else if kind.is_file() {
+            if target.exists() {
+                skipped += 1;
+            } else {
+                io_context(fs::copy(&source, &target), &source)?;
+                println!("map: {} -> {}", source.display(), target.display());
+                copied += 1;
+            }
+        }
+    }
+    Ok((copied, skipped))
 }
 
 /// The freshly built DLL sits next to this executable in the cargo target dir.
