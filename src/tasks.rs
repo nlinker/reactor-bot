@@ -26,10 +26,10 @@ const RALLY_STANDOFF: i32 = 12 * 32;
 /// How close a fighter must come to the pack to decide the fight (pixels).
 const ENGAGE_REACH: i32 = 10 * 32;
 
-/// When nothing is left in sight, every ling sweeps the enemy base square
-/// on its own: five stops to a row, rows a stride apart, each ling
-/// starting from its own stop and rotating through the grid. An idle ling
-/// walks to its next stop - reached or given up on, either way it moves.
+/// The base-square sweep: a zigzag grid around the enemy base, five stops
+/// to a row, rows a stride apart. The pack walks one shared worklist -
+/// these 25 base stops first, then the map-wide stops (`SWEEP_MAP_STEP`)
+/// - and an idle ling, its stop reached or given up on, grabs the next.
 const SWEEP_SPAN: i32 = 16 * 32;
 const SWEEP_STEP: i32 = 8 * 32;
 const SWEEP_COLS: usize = 5;
@@ -38,9 +38,9 @@ const SWEEP_POINTS: usize = 25;
 /// The pack near enough to the base to sweep instead of marching (pixels).
 const SWEEP_REACH: i32 = 25 * 32;
 
-/// The map-wide sweep: rows and columns a stride apart over the whole
-/// map, expansions included. Dense enough to leave no ring unswept
-/// between the base grid and the nearest map stops.
+/// The stride of the map-wide sweep: rows and columns this far apart over
+/// the whole map, expansions included. Dense enough that no gap is left
+/// between the base grid and the map stops.
 const SWEEP_MAP_STEP: i32 = 8 * 32;
 
 /// The ring the pack closes on around a fighter (pixels). A zealot
@@ -68,7 +68,7 @@ pub async fn heartbeat<'game>(game: Game<'game>, logger: Rc<Logger>) {
 }
 
 /// Sends every current drone to a patch: a worker keeps its patch on its
-/// own afterwards, so one order per drone is enough; the drones trained
+/// own afterwards, so one order per drone is enough. The drones trained
 /// later get no orders by default.
 pub fn send_drones_to_mine<'game>(game: Game<'game>, logger: &Logger) {
     let mut taken: Vec<Unit<'game>> = Vec::new();
@@ -138,14 +138,12 @@ pub async fn morph_larva<'game>(
     Ok(())
 }
 
-/// The ling machine: the point is the lings, every larva morphs into a
-/// pair while the supply holds. When the supply is capped and the minerals
-/// pile up, one larva becomes an overlord instead - it makes room, and the
-/// lings continue after it. One overlord in flight at a time. The larvae
-/// are morphed explicitly - the hatchery-wide `train` routes same-frame
-/// orders to the same first larva - and one morph at a time: the call
-/// returns only once it has landed, so the same larva never comes up
-/// twice.
+/// The ling machine: every larva morphs into a pair while the supply
+/// holds. Supply capped and the minerals piled up, one larva becomes an
+/// overlord instead - it makes room, the lings continue after it. One
+/// overlord in flight at a time. The larvae are morphed explicitly and
+/// one at a time (see `morph_larva` for why), so the same larva never
+/// comes up twice.
 pub async fn lings<'game>(game: Game<'game>, treasury: Treasury, logger: Rc<Logger>) {
     let me = game.self_player().expect("the bot plays a match, not a replay");
     loop {
@@ -298,15 +296,14 @@ async fn trip_and_report<'game>(
 }
 
 /// The army driver: one tactic for the whole pack, picked from what the
-/// lings have collectively seen. The pack focus-fires one enemy at a
-/// time - the nearest fighter when it outnumbers the nearby fighters, the
-/// workers when no fighter is near, the buildings once the raid is over.
-/// Outnumbered, it groups up at the rally out of the enemy's reach and
-/// waits for the pairs to make it a pack. With nothing to bite it sits at
-/// the mineral line while the workers may still live, else it marches.
-/// The army target is the scouted location, else the deduced one, else
-/// the map center - a fresh target re-points everyone, the lings on
-/// their way included, and idle lings join the march by themselves.
+/// lings have collectively seen. It focus-fires one enemy at a time,
+/// fighters first while it outnumbers them (the full priority in
+/// `tactic`). Outnumbered, it groups up at the rally out of the enemy's
+/// reach and waits for the pairs to make it a pack. With nothing to bite
+/// it sweeps the base square when near the target, else it marches. The
+/// army target is the scouted location, else the deduced one, else a
+/// diagonal toward the farthest unchecked start - a fresh target
+/// re-points everyone, and idle lings join the march by themselves.
 pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) {
     let me = game.self_player().expect("the bot plays a match, not a replay");
     let mine = me.start_location();
@@ -450,7 +447,7 @@ pub async fn attack<'game>(game: Game<'game>, logger: Rc<Logger>, intel: Intel) 
                 // enemy base first - the expansions are what the fog
                 // still hides, and the near ones first. An idle ling has
                 // finished its stop - reached it or given up on it, water
-                // and cliffs count too - so it grabs the next one; many
+                // and cliffs count too - so it grabs the next one. Many
                 // lings split the list, none walks it alone.
                 if sweep_order.is_none() {
                     let mut stops: Vec<Position> = (0..map_sweep_stops(game))
@@ -572,7 +569,7 @@ fn tactic<'game>(
         return Tactic::Bite(building);
     }
     // Nothing to bite anywhere: if the pack is at the base, it sweeps
-    // the ring around it together - the fog hides what is left, workers
+    // surrounding rings together - the fog hides what is left, workers
     // included.
     if sight.center.distance_squared(target) <= SWEEP_REACH * SWEEP_REACH {
         return Tactic::Sweep;
@@ -764,7 +761,7 @@ fn start_location_in_sight<'game>(game: Game<'game>, unit: Unit<'game>) -> Optio
 }
 
 /// Orders the unit to move and awaits the whole trip. The order being
-/// refused and the unit dying mid-trip are errors; the trip ends with the
+/// refused and the unit dying mid-trip are errors. The trip ends with the
 /// first value `watch` yields on the way, or `None` once the unit idles at
 /// the target.
 async fn move_to<'game, T>(
@@ -1001,11 +998,9 @@ fn is_idle_now(game: Game<'_>, unit: Unit<'_>) -> bool {
     unit.is_idle() && unit.last_command_frame() + game.latency_frames() <= game.frame_count()
 }
 
-/// The closest point to `from` at which the nearest enemy start location
-/// enters the overlord's sight: on the straight line to it, one sight
-/// range short of the location. Start locations share the map side with
-/// each other, so the line runs along the side instead of cutting through
-/// the middle, and the location is seen from it without flying over it.
+/// The closest point to `from` from which the nearest enemy start
+/// location enters the overlord's sight: on the straight line to it, one
+/// sight range short of the location.
 fn sight_point(game: Game<'_>, from: Position) -> (Position, TilePosition) {
     let me = game.self_player().expect("the bot plays a match, not a replay");
     // `sight_range` is already in pixels.

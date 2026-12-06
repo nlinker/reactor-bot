@@ -7,22 +7,22 @@ fn log_name() -> String {
     format!("{}.log", env!("CARGO_PKG_NAME"))
 }
 
-/// Append-only text log beside the game executable's working directory.
-/// Decision points only (a build issued or failed, a race scouted), so the
-/// file stays small even in long matches.
+/// Append-only text log, opened in `bwapi-data` beside the current
+/// directory. Decision points only (a build issued or failed, a race
+/// scouted), so the file stays small even in long matches.
 pub struct Logger {
     file: RefCell<Option<File>>,
 }
 
 impl Logger {
-    /// Creates the file (in the BWAPI data dir when present, otherwise
-    /// beside the current directory), discarding the previous match's log.
-    /// Errors stay silent: logging must never break the bot.
+    /// Creates the file in `bwapi-data` under the current directory,
+    /// falling back to the directory itself. Truncates the previous
+    /// match's log. Errors stay silent: logging must never break the bot.
     pub fn open() -> Logger {
         Logger::open_named(&log_name())
     }
 
-    /// Opens a log with the given file name, truncating it. Same placement
+    /// Opens a log with the given file name, truncated. Same placement
     /// rules as `open`.
     pub fn open_named(name: &str) -> Logger {
         let file = File::create(format!("bwapi-data/{name}"))

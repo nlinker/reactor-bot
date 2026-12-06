@@ -1,7 +1,7 @@
-//! Launches a match through bwheadless against an untouched StarCraft
-//! install: the game tree is only read, everything the bot needs lives
-//! in `bw_stuff` - the BWAPI.dll, the `bwapi.ini`, the bot DLL - and
-//! `--installpath` points BWAPI there.
+//! Launches a match through bwheadless: the game tree is only read,
+//! everything the bot needs lives in `bw_stuff` - the BWAPI.dll, the
+//! `bwapi.ini`, the bot DLL, the maps. BWAPI is steered to the ini with
+//! the `BWAPI_CONFIG_INI` environment variable (see `run_game`).
 
 use std::{
     env, fs,
@@ -10,7 +10,7 @@ use std::{
 };
 
 /// The StarCraft copy inside the bot's own tree, relative to the crate
-/// root. Read only: nothing is ever copied into it. Override with
+/// root. Read-only except `maps`, which `sync_maps` fills. Override with
 /// `--scbw <path>` or `SCBW_DIR`.
 const DEFAULT_SCBW: &str = "./bw_stuff/scbw";
 
@@ -32,8 +32,8 @@ fn run() -> Result<(), String> {
         return Err(format!("bundled {BW_STUFF} not found: {}", bundle.display()));
     }
 
-    // The one copy the run makes: the fresh bot DLL into our own
-    // bwapi-data/ai, where the `ai=` line of bwapi.ini expects it.
+    // The fresh bot DLL goes into our own bwapi-data/ai, where the
+    // `ai=` line of bwapi.ini expects it.
     let ai_dir = bundle.join("bwapi-data").join("ai");
     fs::create_dir_all(&ai_dir).map_err(|e| format!("cannot create {}: {e}", ai_dir.display()))?;
     let dll = find_bot_dll()?;
@@ -52,13 +52,13 @@ fn run() -> Result<(), String> {
     run_game(&scbw, &bundle)
 }
 
-/// Launches the game through bwheadless: every path absolute, the game
-/// tree untouched. `--installpath` is the key: BWAPI locates its
-/// `bwapi-data/bwapi.ini` - and resolves the `ai=`, `map=` lines in it -
-/// against that path, so it points at `bw_stuff`, not at the install.
-/// The working directory is `bw_stuff` too, so the bot's own logs land
-/// beside its `bwapi-data`. `--headful` keeps the window visible for the
-/// bot overlay.
+/// Launches the game through bwheadless, every path absolute. The key is
+/// `BWAPI_CONFIG_INI`: BWAPI locates its bwapi.ini from the game process
+/// image, so without the variable it would miss `scbw/bwapi-data` and
+/// fall back to every default. `--installpath` only feeds the registry
+/// `InstallPath` that storm queries. The working directory is `bw_stuff`:
+/// the relative `ai=` resolves against it, and the bot's logs land beside
+/// its `bwapi-data`. `--headful` keeps the window visible for the overlay.
 fn run_game(scbw: &Path, bundle: &Path) -> Result<(), String> {
     let exe = scbw.join("StarCraft.exe");
     if !exe.is_file() {
@@ -90,7 +90,7 @@ fn run_game(scbw: &Path, bundle: &Path) -> Result<(), String> {
 }
 
 /// The StarCraft install directory: `--scbw <path>`, else `SCBW_DIR`,
-/// else the default beside the workspace.
+/// else the default inside `bw_stuff`.
 fn scbw_dir() -> Result<PathBuf, String> {
     let args: Vec<String> = env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--scbw") {
@@ -107,8 +107,9 @@ fn scbw_dir() -> Result<PathBuf, String> {
     Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join(DEFAULT_SCBW))
 }
 
-/// Copies the bundled maps into the game's `maps` tree. Only new files
-/// are copied: the game tree keeps what it already has.
+/// Copies the bundled maps into the game's `maps` tree, new files only.
+/// BWAPI opens the `map=` scenario against the game tree's directory, so
+/// the maps must exist there too.
 fn sync_maps(bundle: &Path, scbw: &Path) -> Result<(), String> {
     let src = bundle.join("maps");
     let dst = scbw.join("maps");

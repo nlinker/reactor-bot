@@ -18,8 +18,8 @@ use tasks::heartbeat;
 /// once the lings draw first blood.
 const LOCAL_SPEED_START: i32 = 0;
 
-/// Game speed once the lings engage. Zero for now: the whole match runs
-/// at the fastest speed, the slowdown is disabled.
+/// Game speed once the lings engage: one notch below the start speed,
+/// set once at the first bite so the fight is readable.
 const ENGAGE_SPEED: i32 = 1;
 
 /// The bot of one match: the tasks and what they share.
