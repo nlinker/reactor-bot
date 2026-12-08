@@ -4,6 +4,8 @@ A BWAPI bot that defines its strategy in async notation. The example is
 the 4pool rush. The bot is able to win against built-in AI on the 4-player
 medium maps (e.g. Andromeda or Jade).
 
+<video src="demo/Screen%20Recording%202026-12-06%20144352.mp4" controls width="640"></video>
+
 ## Prerequisites
 
 - Windows x64 for the tooling, the game runs as a 32-bit process
